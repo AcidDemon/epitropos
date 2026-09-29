@@ -20,9 +20,12 @@ let
   tomlFormat = pkgs.formats.toml { };
 
   # katagrapho only accepts recipient files under /etc/katagrapho, /etc/age,
-  # or /etc/epitropos. A path-literal recipientFile is copied into the nix
-  # store, which katagrapho rejects at session start — and with the default
-  # closed fail policy that denies every recorded login. Install store paths
+  # or /etc/epitropos — checked lexically on the configured path, with no
+  # canonicalization (see katagrapho src/main.rs recipient_path_allowed), so
+  # an /etc symlink into the store is accepted but a store path is not.
+  # A path-literal recipientFile is copied into the nix store, which katagrapho
+  # rejects at session start — and with the default closed fail policy that
+  # denies every recorded login. Install store paths
   # into /etc/epitropos and point the config there; non-store paths (already
   # under /etc, or provisioned at runtime) pass through unchanged.
   recipientInStore =
@@ -284,10 +287,49 @@ in
         message = "services.epitropos.live.enable requires services.epitropos.live.recipientFile (the operator's age public recipient).";
       }
       {
+        # enable defaults true, recipientFile defaults null: that pair renders
+        # recipient_file = "" into the TOML, which no loader rejects, so the
+        # proxy starts and katagrapho exits on the empty path at session start.
+        # Closed fail policy then denies every recorded login on a host that
+        # evaluated clean.
+        assertion = !cfg.encryption.enable || cfg.encryption.recipientFile != null;
+        message = "epitropos: services.epitropos.encryption.enable is true (the default) but encryption.recipientFile is null; recordings would be encrypted to nobody and every recorded session would fail. Set encryption.recipientFile, or encryption.enable = false.";
+      }
+      {
+        # Same lockout, reached from the other side: a secret-manager path like
+        # /run/agenix/... evaluates and deploys fine, then fails katagrapho's
+        # allowlist at the first login. Store paths are fine — the activation
+        # script below copies them into /etc/epitropos.
+        assertion =
+          cfg.encryption.recipientFile == null
+          || recipientInStore
+          || (
+            # katagrapho rejects any `..` component too, so /etc/epitropos/../run/…
+            # would pass hasPrefix here and still lock the host out at login.
+            !lib.hasInfix "/../" (toString cfg.encryption.recipientFile)
+            && lib.any (d: lib.hasPrefix d (toString cfg.encryption.recipientFile)) [
+              "/etc/katagrapho/"
+              "/etc/age/"
+              "/etc/epitropos/"
+            ]
+          );
+        message = "epitropos: services.epitropos.encryption.recipientFile = \"${toString cfg.encryption.recipientFile}\" is not a path katagrapho will accept. It checks the configured path lexically — no canonicalization, so an /etc symlink into the nix store is fine — and requires it under /etc/katagrapho, /etc/age or /etc/epitropos with no \"..\" component, so runtime secret dirs (/run/agenix, /run/secrets) are rejected at session start and — under the default closed fail policy — deny every recorded login. Use a nix store path (age recipients are public keys; this module copies it to /etc/epitropos/recording-recipients) or have your secret manager place the file under one of those three directories.";
+      }
+      {
         # internal-sftp runs inside sshd and never execs the user's login
         # shell, so sftp/scp sessions would bypass recording entirely.
         # The default external sftp-server goes through the shell wrapper.
-        assertion = config.services.openssh.sftpServerExecutable or "" != "internal-sftp";
+        # NOT `config.services.openssh.sftpServerExecutable or ""`: `or` only
+        # catches a MISSING attribute. The option is always declared, and on a
+        # host that never touches openssh it is declared with no value, so
+        # forcing it throws "was accessed but has no value defined" and takes
+        # the whole system eval down — masking the recipientFile assertions
+        # above with a stack trace instead of their actionable message. `||` is
+        # lazy, so gating on openssh.enable never forces the option when sshd
+        # is off. Do not "simplify" this back to `or`.
+        assertion =
+          !(config.services.openssh.enable or false)
+          || config.services.openssh.sftpServerExecutable != "internal-sftp";
         message = "epitropos: services.openssh.sftpServerExecutable = \"internal-sftp\" bypasses session recording (sftp never execs the login shell); use the default external sftp-server.";
       }
     ];
@@ -368,14 +410,19 @@ in
       group = cfg.proxyGroup;
     };
 
-    # Materialize the recipient as a REAL file, not an environment.etc symlink.
-    # katagrapho only accepts recipient paths under /etc/katagrapho, /etc/age,
-    # or /etc/epitropos, and it canonicalizes before checking: an /etc symlink
-    # into the nix store resolves back out of the allowlist and is rejected,
-    # which under a closed fail policy denies every recorded login. A copied
-    # file has no symlink to follow, so its canonical path stays in
-    # /etc/epitropos. Age recipients are public keys, so 0444 is fine, and
-    # katagrapho reads it as session-writer (not the proxy group).
+    # Give the store-path recipient an address under /etc/epitropos, which is
+    # what the generated config points at. katagrapho only accepts recipient
+    # paths under /etc/katagrapho, /etc/age or /etc/epitropos, and it checks
+    # the CONFIGURED path lexically — it does NOT canonicalize, precisely so
+    # that /etc symlinks into the immutable store keep working — so the bare
+    # store path is what it would reject, not the symlink. Under a closed fail
+    # policy that rejection denies every recorded login.
+    # ponytail: an environment.etc symlink would pass the same lexical check;
+    # this stays a copy because 0444 with no symlink to follow is one less
+    # thing to reason about. Fold it into environment.etc if the activation
+    # script ever becomes a maintenance cost.
+    # Age recipients are public keys, so 0444 is fine, and katagrapho reads it
+    # as session-writer (not the proxy group).
     # Runs after the `etc` activation so /etc/epitropos exists.
     system.activationScripts.epitroposRecipient = mkIf recipientInStore {
       deps = [ "etc" ];

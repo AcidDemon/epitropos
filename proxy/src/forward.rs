@@ -314,6 +314,95 @@ fn write_pem(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
 // Push
 // ---------------------------------------------------------------------------
 
+/// Katagrapho names recordings `{sid}.part{N}{suffix}` where the suffix is
+/// configurable (default `.cast.age`), so derive the real filename by scanning
+/// the user dir instead of hardcoding a suffix. Sidecars are excluded.
+fn find_recording(user_dir: &Path, session_id: &str, part: u32) -> Option<String> {
+    // Trailing '.' keeps part1 from matching part10 (katagrapho enforces
+    // suffixes start with '.').
+    let prefix = format!("{session_id}.part{part}.");
+    fs::read_dir(user_dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| {
+            n.starts_with(&prefix)
+                && !n.ends_with(".manifest.json")
+                && !n.ends_with(".events.json")
+                && !n.ends_with(".privileges.json")
+        })
+        // min() makes the pick deterministic if several suffixes ever coexist
+        .min()
+}
+
+/// Exit codes push uses so the operator (and the timer's OnFailure) can tell a
+/// transient outage from something retrying will never fix. 1 stays "retry me".
+const EXIT_PERMANENT: i32 = 3;
+const EXIT_CHAIN_GAP: i32 = 4;
+
+/// True only for statuses that mean the collector's head now includes this
+/// entry, so last_shipped may move past it. 409 is deliberately NOT one: the
+/// collector answers 409 from exactly one place ("different recording already
+/// stored") and it stores nothing and never advances its head there, so
+/// advancing ours would jump a chain link and 412 every later entry. A real
+/// duplicate retry comes back 200 with "idempotent": true.
+fn status_advances_cursor(status: u16) -> bool {
+    status == 200
+}
+
+/// Operator wording for a 4xx verdict. 401 is the exception to "permanent":
+/// the collector also answers 401 when IT fails to read our signing.pub, which
+/// is a disk/mount problem on its side that clears, so do not assert more
+/// certainty than the status code carries.
+fn reject_wording(status: u16) -> (&'static str, &'static str) {
+    if status == 401 {
+        (
+            "REJECTED",
+            "The collector refused our identity. Usually enrollment (re-enroll this sender);\n  \
+             it also answers 401 when it cannot read our signing.pub, which clears on its own.\n  \
+             The timer retries on the next tick either way.",
+        )
+    } else {
+        (
+            "PERMANENT REJECT",
+            "The collector will not accept this entry; retrying cannot help.",
+        )
+    }
+}
+
+/// Resolve the recording + manifest sidecar for one head-log entry, or say why
+/// not. Returns Err rather than None on purpose: the caller must stop, never
+/// skip forward (see `stop_chain_gap`).
+fn resolve_recording(user_dir: &Path, session_id: &str, part: u32) -> Result<String, String> {
+    // Read the dir first so EACCES reports as itself — find_recording's
+    // read_dir(..).ok()? collapses it into "not found", and "the file is gone"
+    // and "the forwarder cannot read it" need different operator responses.
+    fs::read_dir(user_dir).map_err(|e| format!("read {}: {e}", user_dir.display()))?;
+    let name = find_recording(user_dir, session_id, part).ok_or_else(|| {
+        format!(
+            "no recording for {session_id} part {part} in {}",
+            user_dir.display()
+        )
+    })?;
+    if !user_dir.join(format!("{name}.manifest.json")).exists() {
+        return Err(format!("missing manifest sidecar for {name}"));
+    }
+    Ok(name)
+}
+
+/// katagrapho signs prev_manifest_hash from the local chain head, so the head
+/// log is a strict total order and the collector 412s anything out of sequence.
+/// Skipping an entry therefore poisons every later one — stop loudly instead.
+fn stop_chain_gap(detail: &str) -> ! {
+    eprintln!("epitropos-forward: CHAIN GAP: {detail}");
+    eprintln!(
+        "  The next entry's prev_manifest_hash points at this one, so shipping past it\n  \
+         makes the collector reject everything after it (HTTP 412). last_shipped was NOT\n  \
+         advanced. Restore the recording, or reset this sender's head on the collector,\n  \
+         then re-run. Retrying on the timer will not clear this."
+    );
+    std::process::exit(EXIT_CHAIN_GAP)
+}
+
 fn cmd_push(_args: &[String]) -> Result<(), String> {
     let head_log = PathBuf::from(DEFAULT_HEAD_LOG);
     let recording_root = PathBuf::from(DEFAULT_RECORDING_ROOT);
@@ -374,23 +463,25 @@ fn cmd_push(_args: &[String]) -> Result<(), String> {
 
     let mut shipped = 0;
     for line in pending.iter().take(16) {
+        if line.trim().is_empty() {
+            continue; // blank line carries no chain link
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 5 {
-            continue;
+            stop_chain_gap(&format!("malformed head log line: {line}"));
         }
         let (user, session_id, part_str, manifest_hash) = (parts[1], parts[2], parts[3], parts[4]);
-        let part: u32 = part_str.parse().unwrap_or(0);
+        let Ok(part) = part_str.parse::<u32>() else {
+            stop_chain_gap(&format!("unparseable part number {part_str:?} in: {line}"));
+        };
 
-        let rec_name = format!("{session_id}.part{part}.kgv1.age");
-        let rec_path = recording_root.join(user).join(&rec_name);
-        let sidecar_path = recording_root
-            .join(user)
-            .join(format!("{rec_name}.manifest.json"));
-
-        if !rec_path.exists() || !sidecar_path.exists() {
-            eprintln!("Missing files for {session_id} part {part}; skipping");
-            continue;
-        }
+        let user_dir = recording_root.join(user);
+        let rec_name = match resolve_recording(&user_dir, session_id, part) {
+            Ok(n) => n,
+            Err(e) => stop_chain_gap(&e),
+        };
+        let rec_path = user_dir.join(&rec_name);
+        let sidecar_path = user_dir.join(format!("{rec_name}.manifest.json"));
 
         let sidecar_bytes = fs::read(&sidecar_path).map_err(|e| format!("read sidecar: {e}"))?;
         let recording_bytes = fs::read(&rec_path).map_err(|e| format!("read recording: {e}"))?;
@@ -409,24 +500,54 @@ fn cmd_push(_args: &[String]) -> Result<(), String> {
             .set("Content-Type", "application/octet-stream")
             .send_bytes(&body)
         {
-            Ok(r) if r.status() == 200 || r.status() == 409 => {
+            Ok(r) if status_advances_cursor(r.status()) => {
                 eprintln!("  OK ({})", r.status());
+            }
+            Ok(r) if r.status() == 409 => {
+                let b = r.into_string().unwrap_or_default();
+                eprintln!(
+                    "epitropos-forward: CONFLICT: a DIFFERENT recording is already stored for \
+                     {session_id} part {part} (HTTP 409): {b}"
+                );
+                eprintln!(
+                    "  The collector kept its copy and did NOT advance its head, so last_shipped\n  \
+                     was NOT advanced either. Either two hosts enrolled under one sender name, or\n  \
+                     this recording was rewritten locally after it was first shipped. Compare the\n  \
+                     local file's sha256 against the stored one before touching either side; do\n  \
+                     not delete the collector's copy to make this go away."
+                );
+                std::process::exit(EXIT_PERMANENT);
+            }
+            Ok(r) if r.status() == 412 => {
+                let b = r.into_string().unwrap_or_default();
+                stop_chain_gap(&format!(
+                    "collector rejected {session_id} part {part} out of sequence (HTTP 412): {b}"
+                ));
+            }
+            Ok(r) if (400..500).contains(&r.status()) => {
+                // A 4xx is a verdict, not an outage: the same bytes will be
+                // rejected forever, so exiting 1 would look like a flapping
+                // collector on every timer tick.
+                let st = r.status();
+                let b = r.into_string().unwrap_or_default();
+                let (label, advice) = reject_wording(st);
+                eprintln!("epitropos-forward: {label}: {session_id} part {part} (HTTP {st}): {b}");
+                eprintln!("  {advice}");
+                std::process::exit(EXIT_PERMANENT);
             }
             Ok(r) => {
                 let st = r.status();
                 let b = r.into_string().unwrap_or_default();
-                return Err(format!("push failed (HTTP {st}): {b}"));
+                return Err(format!("push failed, will retry (HTTP {st}): {b}"));
             }
-            Err(e) => return Err(format!("push failed: {e}")),
+            Err(e) => return Err(format!("push failed, will retry: {e}")),
         }
 
         // Best-effort: ship the authoritative privilege-events sidecar if the
         // epitropos-audit daemon has already produced it. Timing: it is produced
         // on manifest arrival, so it usually exists by this tick. ponytail: no
         // re-ship if it lands after this entry advances — robust backfill deferred.
-        let priv_path = recording_root
-            .join(user)
-            .join(format!("{rec_name}.privileges.json"));
+        let priv_path = user_dir.join(format!("{rec_name}.privileges.json"));
         if priv_path.exists() {
             match fs::read(&priv_path) {
                 Ok(priv_bytes) => {
@@ -513,6 +634,73 @@ fn cmd_status(_args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
+
+    #[test]
+    fn find_recording_derives_real_suffix_and_skips_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "s1.part0.cast.age",
+            "s1.part0.cast.age.manifest.json",
+            "s1.part0.cast.age.events.json",
+            "s1.part0.cast.age.privileges.json",
+            "s1.part10.cast.age",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(
+            find_recording(dir.path(), "s1", 0).as_deref(),
+            Some("s1.part0.cast.age")
+        );
+        // part1 must not match part10; part10 resolves to its own file.
+        assert_eq!(find_recording(dir.path(), "s1", 1), None);
+        assert_eq!(
+            find_recording(dir.path(), "s1", 10).as_deref(),
+            Some("s1.part10.cast.age")
+        );
+    }
+
+    #[test]
+    fn resolve_recording_stops_instead_of_skipping_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("alice");
+        fs::create_dir(&user).unwrap();
+
+        // Every unusable state must be an Err the caller stops on. If any of
+        // these came back as "skip this entry", last_shipped would jump a chain
+        // link and the collector would 412 every later entry forever.
+        assert!(resolve_recording(&user, "s1", 0).is_err(), "no recording");
+        fs::write(user.join("s1.part0.cast.age"), b"x").unwrap();
+        assert!(resolve_recording(&user, "s1", 0).is_err(), "no sidecar");
+        assert!(
+            resolve_recording(&dir.path().join("bob"), "s1", 0).is_err(),
+            "unreadable user dir"
+        );
+
+        fs::write(user.join("s1.part0.cast.age.manifest.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_recording(&user, "s1", 0).unwrap(),
+            "s1.part0.cast.age"
+        );
+    }
+
+    #[test]
+    fn only_200_advances_last_shipped() {
+        assert!(status_advances_cursor(200));
+        // 409 means "a different recording is already stored": the collector
+        // kept nothing and its head did not move. Advancing past it jumps a
+        // chain link and every later entry 412s against a stale head.
+        assert!(!status_advances_cursor(409));
+        for st in [400, 401, 412, 422, 500, 503] {
+            assert!(!status_advances_cursor(st), "{st} must not advance");
+        }
+
+        // 401 can be the collector failing to read its own copy of our
+        // signing.pub, which clears; don't promise permanence.
+        let (label, advice) = reject_wording(401);
+        assert_ne!(label, "PERMANENT REJECT");
+        assert!(!advice.contains("cannot help"));
+        assert_eq!(reject_wording(403).0, "PERMANENT REJECT");
+    }
 
     #[test]
     fn pinned_server_verifier_matches_only_expected_fingerprint() {

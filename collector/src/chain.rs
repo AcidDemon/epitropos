@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -91,7 +91,7 @@ pub fn write_head(chain: &SenderChain, hex_hash: &str) -> Result<(), CollectorEr
         .create(true)
         .write(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(0o640)
         .open(&tmp)
         .map_err(|e| CollectorError::Chain(format!("open head tmp: {e}")))?;
     f.write_all(hex_hash.as_bytes())
@@ -99,6 +99,10 @@ pub fn write_head(chain: &SenderChain, hex_hash: &str) -> Result<(), CollectorEr
     f.sync_all()
         .map_err(|e| CollectorError::Chain(format!("fsync head: {e}")))?;
     drop(f);
+    // Force mode after open (umask-proof), like storage::put_atomic: group
+    // read is the only access path for non-root consumers of the tree.
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o640))
+        .map_err(|e| CollectorError::Chain(format!("chmod head: {e}")))?;
     fs::rename(&tmp, &chain.head)
         .map_err(|e| CollectorError::Chain(format!("rename head: {e}")))?;
     Ok(())
@@ -164,6 +168,9 @@ mod tests {
         let new_hash = "a".repeat(64);
         strict_advance(&c, GENESIS_PREV, &new_hash).unwrap();
         assert_eq!(read_head(&c).unwrap(), new_hash);
+        // Group-readable so theatron (group member) can detect truncation.
+        let mode = fs::metadata(&c.head).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 
     #[test]

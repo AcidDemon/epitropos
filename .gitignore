@@ -1,2 +1,5 @@
 /target
 /.worktrees
+/result
+/result-*
+pam/*.so

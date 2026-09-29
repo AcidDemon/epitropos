@@ -23,7 +23,21 @@ pub struct LoopResult {
     pub shell_exit_code: i32,
     pub recording_failed: bool,
     pub failure_reason: Option<String>,
+    /// The loop ended because we caught SIGTERM/SIGINT/SIGHUP and forwarded
+    /// it, not because the shell exited on its own. Drives `end_reason` in
+    /// the audit trail — without it a killed session is journalled as "eof".
+    pub terminated_by_signal: bool,
 }
+
+/// How long the shell gets to honour the SIGTERM we forwarded before we
+/// SIGKILL it. SIGTERM is catchable and ignorable, so without a bound the
+/// blocking waitpid at the end of `run` would wedge the proxy forever on a
+/// shell that swallows it.
+///
+/// ponytail: 2s flat, polled at 50ms — it runs once per session at teardown
+/// so the wakeups are free. Make it a config knob only if a real shell is
+/// found needing longer to clean up.
+const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 enum WriteError {
     BrokenPipe,
@@ -123,6 +137,21 @@ fn reap_shell(shell_pid: libc::pid_t) -> Option<i32> {
     }
 }
 
+/// Poll for the shell to exit for up to `grace`. Returns its exit code, or
+/// None if it outlived the grace period and needs a SIGKILL.
+fn wait_shell_grace(shell_pid: libc::pid_t, grace: std::time::Duration) -> Option<i32> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if let Some(code) = reap_shell(shell_pid) {
+            return Some(code);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[allow(clippy::collapsible_if)]
 pub fn run(
     cfg: &LoopConfig,
@@ -136,6 +165,7 @@ pub fn run(
     let mut recording_failed = false;
     let mut failure_reason: Option<String> = None;
     let mut shell_exited = false;
+    let mut terminated_by_signal = false;
 
     // pollfds[0] = user_stdin, pollfds[1] = pty_master, pollfds[2] = signal_pipe
     let mut pollfds = [
@@ -216,10 +246,13 @@ pub fn run(
                 unsafe {
                     libc::kill(-cfg.shell_pid, libc::SIGTERM);
                 }
-                shell_exited = true;
+                // NOT shell_exited: SIGTERM is catchable and ignorable, so the
+                // shell may well still be alive and attached to the PTY. The
+                // teardown below is what actually makes sure it dies.
+                terminated_by_signal = true;
             }
 
-            if shell_exited {
+            if shell_exited || terminated_by_signal {
                 break 'event_loop;
             }
         }
@@ -346,6 +379,17 @@ pub fn run(
     // waitpid below returns promptly instead of hanging on a live shell.
     if recording_failed && !shell_exited {
         crate::process::terminate_shell(cfg.shell_pid);
+    } else if terminated_by_signal && !shell_exited {
+        // We only *forwarded* SIGTERM. Give the shell a grace period to honour
+        // it, then SIGKILL — the session must not outlive the proxy, and the
+        // blocking waitpid below must not hang on a shell that ignores SIGTERM.
+        match wait_shell_grace(cfg.shell_pid, TERM_GRACE) {
+            Some(code) => {
+                shell_exit_code = code;
+                shell_exited = true;
+            }
+            None => crate::process::terminate_shell(cfg.shell_pid),
+        }
     }
 
     // Blocking wait for shell if not yet reaped.
@@ -369,5 +413,114 @@ pub fn run(
         shell_exit_code,
         recording_failed,
         failure_reason,
+        terminated_by_signal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asciicinema::Metadata;
+    use crate::config::{Chunk, RateLimitAction};
+    use crate::signals::{SIGCHLD_RECEIVED, SIGTERM_RECEIVED, SIGWINCH_RECEIVED, SignalState};
+    use std::sync::atomic::Ordering;
+
+    // Non-blocking: `SignalState::drain` reads the self-pipe until it drains,
+    // which never returns on a blocking pipe whose write end is still open.
+    fn pipe() -> (RawFd, RawFd) {
+        let mut fds: [RawFd; 2] = [-1, -1];
+        assert!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0);
+        (fds[0], fds[1])
+    }
+
+    /// A shell that ignores SIGTERM must still be killed and reaped, and the
+    /// session must be reported as signal-terminated with its real exit code —
+    /// not as a clean "eof" exit 0 while the shell runs on unrecorded.
+    #[test]
+    fn sigterm_kills_and_reaps_a_shell_that_ignores_it() {
+        // Fork a child that ignores SIGTERM and blocks forever.
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+
+        let (stdin_r, stdin_w) = pipe();
+        let (pty_r, pty_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+
+        // Arm the term flag and wake the loop through the self-pipe.
+        SIGWINCH_RECEIVED.store(false, Ordering::Release);
+        SIGCHLD_RECEIVED.store(false, Ordering::Release);
+        SIGTERM_RECEIVED.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { libc::write(sig_w, b"T".as_ptr() as *const libc::c_void, 1) },
+            1
+        );
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: sink_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = Recorder::new(
+            Metadata {
+                hostname: "test".into(),
+                boot_id: String::new(),
+                audit_session_id: None,
+                recording_id: "t".into(),
+                user: "t".into(),
+                auth: Default::default(),
+            },
+            Chunk {
+                max_bytes: 65536,
+                max_messages: 256,
+                max_seconds: 60.0,
+            },
+        );
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(sink_w, 10);
+        let mut extra = std::io::sink();
+
+        let start = std::time::Instant::now();
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        let elapsed = start.elapsed();
+
+        // Reaped, not left running, and not reported as a clean exit.
+        assert!(result.terminated_by_signal, "end_reason would say \"eof\"");
+        assert!(!result.recording_failed);
+        assert_eq!(
+            result.shell_exit_code,
+            128 + libc::SIGKILL,
+            "shell was not SIGKILLed after the grace period"
+        );
+        assert_eq!(
+            unsafe { libc::kill(shell_pid, 0) },
+            -1,
+            "shell pid still exists after teardown"
+        );
+        assert!(
+            elapsed < TERM_GRACE * 4,
+            "teardown took {elapsed:?}, grace is {TERM_GRACE:?}"
+        );
+
+        std::mem::forget(signals);
+        for fd in [stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
     }
 }

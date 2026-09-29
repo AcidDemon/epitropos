@@ -465,6 +465,8 @@ fn run() -> Result<(), EpitroposError> {
 
     let end_reason = if result.recording_failed {
         "recording_failed"
+    } else if result.terminated_by_signal {
+        "signal"
     } else {
         "eof"
     };

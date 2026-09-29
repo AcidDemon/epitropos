@@ -89,7 +89,11 @@ fn render_block(title: &str, pairs: &[(&str, String)], styled: bool) -> String {
     let key_w = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut out = format!("{dim}epitropos ▸ {title}{reset}\n");
     for (i, (k, v)) in pairs.iter().enumerate() {
-        let conn = if i + 1 == pairs.len() { "└─" } else { "├─" };
+        let conn = if i + 1 == pairs.len() {
+            "└─"
+        } else {
+            "├─"
+        };
         out.push_str(&format!(
             "{dim}  {conn} {reset}{bold}{k:<key_w$}{reset}{dim}  {v}{reset}\n"
         ));
@@ -136,7 +140,10 @@ mod tests {
     fn unstyled_block_has_no_ansi() {
         let pairs = [("user", "acid".to_string()), ("session", "abc".to_string())];
         let plain = render_block("session recording started", &pairs, false);
-        assert!(!plain.contains('\x1b'), "plain output leaked an escape: {plain:?}");
+        assert!(
+            !plain.contains('\x1b'),
+            "plain output leaked an escape: {plain:?}"
+        );
         assert!(plain.contains("epitropos ▸ session recording started"));
         assert!(plain.contains("├─ user"));
         assert!(plain.contains("└─ session"));

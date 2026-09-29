@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn quantizes_event_times_for_stable_signing() {
         let m = manifest(Some(1), "boot-1"); // started 1000.0, ended 1100.0
-        const FULL_PRECISION_TS: f64 = 1050.971_999_883_651_7; // in window
+        const FULL_PRECISION_TS: f64 = 1_050.971_999_883_651_7; // in window
         let events = [ev(FULL_PRECISION_TS, Some(1))];
         let sc = correlate(&m, &events, "0.1", "c", 0.0, "").unwrap();
         assert_eq!(sc.events[0].t, 50.972); // ms-quantized, round-trip stable

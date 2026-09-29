@@ -39,11 +39,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1788189877,
-        "narHash": "sha256-3DeBKwBCgmzCEXpeSvPmA+OjfkSUR8nGNTKAJWr47HE=",
+        "lastModified": 1788809817,
+        "narHash": "sha256-LS7xm5/aup7NxtDcwRv6AyqTstD44AciVP8Pnavr+z8=",
         "owner": "AcidDemon",
         "repo": "katagrapho",
-        "rev": "3611f91ec5c7eb1436bbc6abe904ac0d21041978",
+        "rev": "4f6ce8e1eb17dcdff4e2c0e8acb252911a66f60e",
         "type": "github"
       },
       "original": {

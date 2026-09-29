@@ -174,10 +174,14 @@
       });
 
       nixosModules = {
+        # `default` stays epitropos-alone on purpose: every already-deployed
+        # consumer of nixosModules.default keeps meaning exactly what it meant.
+        # New deployments import `stack`.
         default = self.nixosModules.epitropos;
         epitropos = import ./nixos-module.nix self;
         collector = import ./nixos-module-collector.nix self;
         audit = import ./nixos-module-audit.nix self;
+        stack = import ./nixos-module-stack.nix { inherit self katagrapho; };
       };
 
       checks = forAllSystems (
@@ -237,6 +241,100 @@
             katagraphoFlake = katagrapho;
             epitroposFlake = self;
           };
+
+          # Eval-only (seconds, builds nothing): the deploy contract, plus the
+          # lockout assertions in nixos-module.nix. Those assertions exist to
+          # turn two real outages into a build error, and until this check
+          # existed nothing in the repo noticed when one of them stopped firing.
+          stack-eval =
+            let
+              mk =
+                extra:
+                nixpkgs.lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    self.nixosModules.stack
+                    {
+                      boot.loader.grub.enable = false;
+                      fileSystems."/" = {
+                        device = "none";
+                        fsType = "tmpfs";
+                      };
+                      system.stateVersion = "25.05";
+                    }
+                    extra
+                  ];
+                };
+              broken = s: builtins.filter (a: !a.assertion) s.config.assertions;
+              fires =
+                s: needle:
+                builtins.any (a: nixpkgs.lib.hasInfix needle a.message) (broken s);
+
+              good = mk {
+                services.openssh.enable = true;
+                services.session-recording = {
+                  enable = true;
+                  ageRecipients = [
+                    "age1yubikey1qtkly5zgk75f7fnwkvru2pcaxps2s6z9pxj4r2lygsr3cnm0wfazzr3rvvu"
+                  ];
+                };
+              };
+              # Same, with NO sshd. Guards the sftpServerExecutable assertion:
+              # that option is declared with no value when sshd is off, and
+              # forcing it throws — `or` does not catch a throwing option, only
+              # a missing attribute, so this must stay a lazy `||`.
+              noSshd = mk {
+                services.session-recording.enable = true;
+                services.epitropos.encryption.enable = false;
+                services.katagrapho.encryption.required = false;
+              };
+              # The two lockout shapes, reached from each side.
+              nullRecipient = mk {
+                services.epitropos.enable = true;
+                services.katagrapho.enable = true;
+              };
+              runtimeSecretPath = mk {
+                services.epitropos = {
+                  enable = true;
+                  encryption.recipientFile = "/run/agenix/recording-recipients";
+                };
+                services.katagrapho.enable = true;
+              };
+              parentRef = mk {
+                services.epitropos = {
+                  enable = true;
+                  encryption.recipientFile = "/etc/epitropos/../run/agenix/r";
+                };
+                services.katagrapho.enable = true;
+              };
+              skewed = mk {
+                services.session-recording.enable = true;
+                services.katagrapho.package =
+                  katagrapho.packages.${system}.katagrapho.overrideAttrs
+                    (_: {
+                      pname = "katagrapho-from-a-stale-lock";
+                    });
+              };
+            in
+            # The stack composes, and both halves read one recipient file.
+            assert broken good == [ ];
+            assert
+              good.config.services.katagrapho.encryption.recipientFile
+              == good.config.services.epitropos.encryption.recipientFile;
+            assert good.config.services.katagrapho.encryption.plugins == [ pkgs.age-plugin-yubikey ];
+            assert good.config.security.wrappers.epitropos.group == good.config.services.katagrapho.group;
+            assert good.config.systemd.services.sshd.serviceConfig.RestrictSUIDSGID == false;
+            # A console-only recorder evaluates, and grows no sshd.
+            assert broken noSshd == [ ];
+            assert !(noSshd.config.systemd.services ? sshd);
+            # Each lockout shape is caught at eval, with its own message.
+            assert fires nullRecipient "encrypted to nobody";
+            assert fires runtimeSecretPath "not a path katagrapho will accept";
+            assert fires parentRef "not a path katagrapho will accept";
+            # Version skew is loud, and is the only thing that fires.
+            assert builtins.length (broken skewed) == 1;
+            assert fires skewed "not the katagrapho epitropos pins";
+            pkgs.runCommand "epitropos-stack-eval" { } "touch $out";
         }
       );
 

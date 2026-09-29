@@ -240,14 +240,7 @@ fn privileges_blocking(
     part: u32,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let peer_fingerprint = peer_fingerprint.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "client certificate required".into(),
-    ))?;
-    let sender_name = find_sender_by_fingerprint(&state.cfg.storage.dir, &peer_fingerprint)
-        .ok_or((StatusCode::UNAUTHORIZED, "client cert not enrolled".into()))?;
-    let sender = SenderDirs::under(&state.cfg.storage.dir, &sender_name)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let sender = authed_sender(&state, peer_fingerprint, &session_id)?;
 
     // The sidecar must describe the URL's session/part and be an audit sidecar.
     let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
@@ -282,6 +275,13 @@ fn privileges_blocking(
         .find(|p| p.exists())
         .ok_or((StatusCode::NOT_FOUND, "recording not stored yet".into()))?;
 
+    // Belt and braces: read_dir only ever yields children of sender.recordings,
+    // but the sidecar is the authoritative privilege record — never derive its
+    // path from something outside this sender's tree.
+    if !rec_path.starts_with(&sender.recordings) {
+        return Err((StatusCode::BAD_REQUEST, "path escapes sender root".into()));
+    }
+
     let priv_path = std::path::PathBuf::from(format!("{}.privileges.json", rec_path.display()));
     storage::put_atomic(&priv_path, body.as_ref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -295,12 +295,26 @@ fn push_blocking(
     part: u32,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Identify the sender from the authenticated mTLS client cert (already
+    // verified as pinned at the TLS layer). O(senders) directory reads with no
+    // crypto — this replaces trial-verifying the manifest against every
+    // enrolled key, which was an unauthenticated CPU-amplification DoS. The
+    // manifest must then still verify against THIS sender's signing key below,
+    // binding the transport identity to the signing identity. Gate first: an
+    // unauthenticated client must not reach the parser or the hasher.
+    let sender = authed_sender(&state, peer_fingerprint, &session_id)?;
+
     // Parse the framed body: u32 BE manifest_len | manifest_json | recording_bytes
     if body.len() < 4 {
         return Err((StatusCode::BAD_REQUEST, "body too short".into()));
     }
     let manifest_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
-    if manifest_len > 65536 || 4 + manifest_len > body.len() {
+    // The manifest carries one entry per flushed chunk, so its size scales with
+    // the part (katagrapho rotates parts at 512 MiB). Bound it by the same
+    // configured body cap rather than a constant that a normal-sized part
+    // already blows past — a 400 here wedges the strict chain permanently.
+    let manifest_cap = state.cfg.storage.max_upload_bytes.min(8 << 20) as usize;
+    if manifest_len > manifest_cap || 4 + manifest_len > body.len() {
         return Err((StatusCode::BAD_REQUEST, "invalid manifest length".into()));
     }
     let manifest_bytes = &body[4..4 + manifest_len];
@@ -317,23 +331,6 @@ fn push_blocking(
             "session/part mismatch with URL".into(),
         ));
     }
-
-    // Identify the sender from the authenticated mTLS client cert (already
-    // verified as pinned at the TLS layer). O(senders) directory reads with no
-    // crypto — this replaces trial-verifying the manifest against every
-    // enrolled key, which was an unauthenticated CPU-amplification DoS. The
-    // manifest must then still verify against THIS sender's signing key below,
-    // binding the transport identity to the signing identity.
-    let peer_fingerprint = peer_fingerprint.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "client certificate required".into(),
-    ))?;
-    let sender_name = find_sender_by_fingerprint(&state.cfg.storage.dir, &peer_fingerprint)
-        .ok_or((StatusCode::UNAUTHORIZED, "client cert not enrolled".into()))?;
-
-    // Load sender state.
-    let sender = SenderDirs::under(&state.cfg.storage.dir, &sender_name)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Verify manifest signature.
     let signing_pub_bytes = std::fs::read(&sender.signing_pub)
@@ -373,20 +370,37 @@ fn push_blocking(
         storage::recording_paths(&sender, &manifest.user, &manifest.session_id, manifest.part)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    // Idempotency: if recording already stored with same hash, return 409 success.
+    // Idempotency: if recording already stored with same hash, this is a retry.
     if rec_path.exists() {
         let existing_hash = sha256_file_hex(&rec_path);
-        if existing_hash == manifest.recording_sha256 {
+        if existing_hash != manifest.recording_sha256 {
+            return Err((
+                StatusCode::CONFLICT,
+                "different recording already stored".into(),
+            ));
+        }
+        // A crash (or ENOSPC on the sidecar) between the recording write and
+        // strict_advance leaves the recording on disk with the head still at
+        // part N-1. Finish the commit on the retry instead of answering with
+        // the stale head: the forwarder would treat that 200 as shipped, and
+        // part N+1 would then 412 against the un-advanced head forever.
+        if current_head == manifest.prev_manifest_hash
+            && current_head != manifest.this_manifest_hash
+        {
+            storage::put_atomic(&sidecar_path, manifest_bytes)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            advance_and_log(&chain_obj, &current_head, &manifest)?;
             return Ok(Json(serde_json::json!({
                 "stored": true,
-                "head_hash": current_head,
+                "head_hash": manifest.this_manifest_hash,
                 "idempotent": true
             })));
         }
-        return Err((
-            StatusCode::CONFLICT,
-            "different recording already stored".into(),
-        ));
+        return Ok(Json(serde_json::json!({
+            "stored": true,
+            "head_hash": current_head,
+            "idempotent": true
+        })));
     }
 
     // Strict chain: prev must match current head.
@@ -407,22 +421,7 @@ fn push_blocking(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     // Advance chain.
-    chain::strict_advance(&chain_obj, &current_head, &manifest.this_manifest_hash)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    chain::append_log(
-        &chain_obj,
-        &format!("{now}"),
-        &manifest.user,
-        &manifest.session_id,
-        manifest.part,
-        &manifest.this_manifest_hash,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    advance_and_log(&chain_obj, &current_head, &manifest)?;
 
     Ok(Json(serde_json::json!({
         "stored": true,
@@ -430,11 +429,63 @@ fn push_blocking(
     })))
 }
 
+/// Commit a stored part to the chain: strict advance then log. Caller must
+/// hold the `ChainLock`.
+fn advance_and_log(
+    chain_obj: &SenderChain,
+    current_head: &str,
+    manifest: &verify::Manifest,
+) -> Result<(), (StatusCode, String)> {
+    chain::strict_advance(chain_obj, current_head, &manifest.this_manifest_hash)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    chain::append_log(
+        chain_obj,
+        &format!("{now}"),
+        &manifest.user,
+        &manifest.session_id,
+        manifest.part,
+        &manifest.this_manifest_hash,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Shared gate for both push endpoints: authenticate the mTLS peer against the
+/// enrolled senders, then reject a path-param `session_id` that is not a safe
+/// filename. Both handlers land the URL's session_id in a filesystem path, and
+/// axum percent-decodes path params, so `..%2F` arrives as a real traversal.
+fn authed_sender(
+    state: &AppState,
+    peer_fingerprint: Option<String>,
+    session_id: &str,
+) -> Result<SenderDirs, (StatusCode, String)> {
+    let peer_fingerprint = peer_fingerprint.ok_or((
+        StatusCode::UNAUTHORIZED,
+        "client certificate required".into(),
+    ))?;
+    let sender_name = find_sender_by_fingerprint(&state.cfg.storage.dir, &peer_fingerprint)
+        .ok_or((StatusCode::UNAUTHORIZED, "client cert not enrolled".into()))?;
+    if !storage::is_safe_name(session_id) {
+        return Err((StatusCode::BAD_REQUEST, "unsafe session_id".into()));
+    }
+    SenderDirs::under(&state.cfg.storage.dir, &sender_name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 /// Resolve the enrolled sender whose pinned cert fingerprint equals `fp_hex`.
 /// Directory reads only, no crypto — the mTLS layer already authenticated the
 /// cert, so this is a plain identity lookup, not an attacker-triggerable
 /// signature loop.
 fn find_sender_by_fingerprint(storage_dir: &std::path::Path, fp_hex: &str) -> Option<String> {
+    // An empty presented fingerprint must never authenticate: a truncated write
+    // or a half-finished enrollment leaves a blank cert.fingerprint, and blank
+    // == blank would hand that sender's identity to a client with no cert.
+    if fp_hex.trim().is_empty() {
+        return None;
+    }
     let senders_dir = storage_dir.join("senders");
     for entry in std::fs::read_dir(&senders_dir).ok()?.flatten() {
         let fp_path = entry.path().join("cert.fingerprint");
@@ -459,6 +510,7 @@ fn sha256_file_hex(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use tempfile::tempdir;
 
     fn state_with(cfg: Config, secret: Vec<u8>) -> AppState {
@@ -553,6 +605,200 @@ mod tests {
             Some("alice")
         );
         assert_eq!(find_sender_by_fingerprint(dir.path(), "deadbeef"), None);
+
+        // A blank cert.fingerprint (truncated write / half-done enrollment)
+        // must not match a client that presented no fingerprint at all.
+        let bob = dir.path().join("senders/bob");
+        std::fs::create_dir_all(&bob).unwrap();
+        std::fs::write(bob.join("cert.fingerprint"), " \n").unwrap();
+        assert_eq!(find_sender_by_fingerprint(dir.path(), ""), None);
+        assert_eq!(find_sender_by_fingerprint(dir.path(), "  "), None);
+    }
+
+    fn state_at(dir: &std::path::Path) -> AppState {
+        let mut cfg = Config::default();
+        cfg.storage.dir = dir.to_path_buf();
+        state_with(cfg, vec![0u8; 32])
+    }
+
+    /// Put a sender on disk the way a completed enrollment would: pinned cert
+    /// fingerprint + ed25519 signing pubkey. Returns its signing key.
+    fn enroll_on_disk(storage_dir: &std::path::Path, name: &str, fp: &str) -> SigningKey {
+        let sender = SenderDirs::under(storage_dir, name).unwrap();
+        sender.ensure_created().unwrap();
+        std::fs::write(&sender.cert_fingerprint, format!("{fp}\n")).unwrap();
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        std::fs::write(&sender.signing_pub, sk.verifying_key().to_bytes()).unwrap();
+        sk
+    }
+
+    /// Frame a signed push body: u32 BE manifest_len | manifest_json | recording.
+    fn signed_body(sk: &SigningKey, session_id: &str, part: u32, prev: &str, rec: &[u8]) -> Bytes {
+        let mut h = Sha256::new();
+        h.update(rec);
+        let mut doc = serde_json::json!({
+            "v": "katagrapho-manifest-v1",
+            "session_id": session_id,
+            "part": part,
+            "user": "alice",
+            "host": "nyx",
+            "boot_id": "00000000-0000-0000-0000-000000000000",
+            "audit_session_id": 42,
+            "started": 1.0,
+            "ended": 2.0,
+            "katagrapho_version": "0.3.0",
+            "katagrapho_commit": "deadbee",
+            "epitropos_version": "0.1.0",
+            "epitropos_commit": "cafebab",
+            "recording_file": format!("{session_id}.part{part}.kgv1.age"),
+            "recording_size": rec.len(),
+            "recording_sha256": hex::encode(h.finalize()),
+            "chunks": [],
+            "end_reason": "eof",
+            "exit_code": 0,
+            "prev_manifest_hash": prev,
+        });
+        // Hash the parsed manifest so the digest matches the collector's own
+        // canonicalization, then sign it.
+        let digest = verify::parse_manifest(&serde_json::to_vec(&doc).unwrap())
+            .unwrap()
+            .compute_hash()
+            .unwrap();
+        doc["this_manifest_hash"] = hex::encode(digest).into();
+        doc["signature"] = verify::test_base64_encode(&sk.sign(&digest).to_bytes()).into();
+
+        let m = serde_json::to_vec(&doc).unwrap();
+        let mut out = (m.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&m);
+        out.extend_from_slice(rec);
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn push_requires_an_enrolled_client_cert() {
+        let dir = tempdir().unwrap();
+        let state = state_at(dir.path());
+        enroll_on_disk(&state.cfg.storage.dir, "alice", "abc123");
+
+        // No client certificate presented at all. Pin the message too: a 401
+        // alone also passes if the None gate is gone and the empty fingerprint
+        // simply fails the enrolment lookup instead.
+        let (code, msg) =
+            push_blocking(state.clone(), None, "s1".into(), 0, Bytes::new()).unwrap_err();
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert!(msg.contains("client certificate required"), "{msg}");
+        // A certificate that is not any enrolled sender's pinned fingerprint.
+        let (code, _) = push_blocking(state, Some("deadbeef".into()), "s1".into(), 0, Bytes::new())
+            .unwrap_err();
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn privileges_requires_an_enrolled_client_cert() {
+        let dir = tempdir().unwrap();
+        let state = state_at(dir.path());
+        enroll_on_disk(&state.cfg.storage.dir, "alice", "abc123");
+
+        let (code, msg) =
+            privileges_blocking(state.clone(), None, "s1".into(), 0, Bytes::new()).unwrap_err();
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert!(msg.contains("client certificate required"), "{msg}");
+        let (code, _) =
+            privileges_blocking(state, Some("deadbeef".into()), "s1".into(), 0, Bytes::new())
+                .unwrap_err();
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn traversal_in_session_id_is_rejected() {
+        let dir = tempdir().unwrap();
+        let state = state_at(dir.path());
+        enroll_on_disk(&state.cfg.storage.dir, "alice", "abc123");
+
+        // axum percent-decodes path params, so `..%2F..%2F` reaches the handler
+        // as a real traversal. Enrolled sender alice must not be able to aim a
+        // sidecar at bob's tree.
+        let evil = "../../bob/recordings/bob/s9";
+        let body = Bytes::from(
+            serde_json::json!({
+                "v": "epitropos-audit-events-v1",
+                "session_id": evil,
+                "part": 0,
+            })
+            .to_string(),
+        );
+        let (code, msg) =
+            privileges_blocking(state.clone(), Some("abc123".into()), evil.into(), 0, body)
+                .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("unsafe session_id"), "got {msg:?}");
+
+        let (code, msg) =
+            push_blocking(state, Some("abc123".into()), evil.into(), 0, Bytes::new()).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("unsafe session_id"), "got {msg:?}");
+    }
+
+    #[test]
+    fn stalled_chain_is_repaired_on_idempotent_repush() {
+        let dir = tempdir().unwrap();
+        let state = state_at(dir.path());
+        let sk = enroll_on_disk(&state.cfg.storage.dir, "alice", "abc123");
+        let sender = SenderDirs::under(&state.cfg.storage.dir, "alice").unwrap();
+        let chain_obj = SenderChain::under(&sender.root);
+
+        // The crash window: the recording landed but head.hash never advanced
+        // (ENOSPC on the sidecar, or an OOM kill, right after the rec write).
+        let rec = b"encrypted-part-0";
+        let (rec_path, _) = storage::recording_paths(&sender, "alice", "s1", 0).unwrap();
+        storage::put_atomic(&rec_path, rec).unwrap();
+        assert_eq!(chain::read_head(&chain_obj).unwrap(), chain::GENESIS_PREV);
+
+        // The forwarder retries: the retry must finish the commit, not answer
+        // with the stale head.
+        let body = signed_body(&sk, "s1", 0, chain::GENESIS_PREV, rec);
+        let resp = push_blocking(state.clone(), Some("abc123".into()), "s1".into(), 0, body)
+            .unwrap()
+            .0;
+        let head = resp["head_hash"].as_str().unwrap().to_string();
+        assert_ne!(head, chain::GENESIS_PREV, "head must have advanced");
+        assert_eq!(chain::read_head(&chain_obj).unwrap(), head);
+
+        // Part 1 now chains onto it instead of 412-ing forever.
+        let body1 = signed_body(&sk, "s1", 1, &head, b"encrypted-part-1");
+        let resp = push_blocking(state, Some("abc123".into()), "s1".into(), 1, body1)
+            .unwrap()
+            .0;
+        assert_eq!(resp["stored"], true);
+    }
+
+    #[test]
+    fn manifest_cap_follows_the_configured_upload_limit() {
+        // A ~474-chunk manifest (~30 MiB of recorded output) used to 400 against
+        // a hardcoded 64 KiB cap while katagrapho rotates parts at 512 MiB.
+        let dir = tempdir().unwrap();
+        let state = state_at(dir.path());
+        let sk = enroll_on_disk(&state.cfg.storage.dir, "alice", "abc123");
+
+        let mut body = signed_body(&sk, "s1", 0, chain::GENESIS_PREV, b"rec").to_vec();
+        let manifest_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        // Pad the manifest past the old constant without changing the framing
+        // arithmetic: the length check must pass, the parse must be what fails.
+        // Pad the manifest past the old 64 KiB constant with trailing
+        // whitespace, which JSON ignores: only the length check can reject it.
+        let pad = 70_000usize.saturating_sub(manifest_len);
+        let at = 4 + manifest_len;
+        body.splice(at..at, vec![b' '; pad]);
+        body[..4].copy_from_slice(&((manifest_len + pad) as u32).to_be_bytes());
+
+        let res = push_blocking(
+            state,
+            Some("abc123".into()),
+            "s1".into(),
+            0,
+            Bytes::from(body),
+        );
+        assert!(res.is_ok(), "70 KiB manifest rejected: {:?}", res.err());
     }
 
     #[tokio::test]

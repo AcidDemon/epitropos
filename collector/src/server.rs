@@ -41,14 +41,25 @@ pub fn router(state: AppState) -> Router {
     let timeout = std::time::Duration::from_secs(state.cfg.listen.request_timeout_seconds);
     let concurrency = state.cfg.listen.max_concurrent_requests;
 
-    Router::new()
-        .route("/v1/health", get(health))
-        .route("/v1/enroll", post(enroll_handler))
+    // The push routes take `Bytes`, so reaching the handler means the whole
+    // body is already resident. Authenticate in a layer instead: it runs
+    // before extraction, so an unenrolled peer is answered 401 without the
+    // collector buffering max_upload_bytes x max_concurrent_requests of it.
+    let push = Router::new()
         .route("/v1/sessions/{session_id}/parts/{part}", post(push_handler))
         .route(
             "/v1/sessions/{session_id}/parts/{part}/privileges",
             post(privileges_handler),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_enrolled_peer,
+        ));
+
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/enroll", post(enroll_handler))
+        .merge(push)
         // Bound resource use: cap the body (the configured max_upload_bytes is
         // now authoritative, replacing axum's silent 2 MiB default), drop
         // slow/stuck requests, and limit in-flight concurrency.
@@ -63,6 +74,31 @@ pub fn router(state: AppState) -> Router {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+/// Reject a push from a peer that is not an enrolled sender, before any
+/// extractor touches the request body. Reads the fingerprint straight off the
+/// extensions so a missing `PeerFingerprint` (no TLS accept loop, i.e. a test
+/// or a future plaintext path) fails closed instead of erroring 500.
+/// `authed_sender` re-checks in the handler; that is the gate of record for
+/// direct calls, this one only keeps the bytes out of RAM.
+async fn require_enrolled_peer(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let fp = req
+        .extensions()
+        .get::<PeerFingerprint>()
+        .and_then(|p| p.0.clone())
+        .ok_or((
+            StatusCode::UNAUTHORIZED,
+            "client certificate required".to_string(),
+        ))?;
+    if find_sender_by_fingerprint(&state.cfg.storage.dir, &fp).is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "client cert not enrolled".into()));
+    }
+    Ok(next.run(req).await)
 }
 
 // --- Enrollment ---
@@ -190,7 +226,8 @@ fn enroll_blocking(
     storage::put_atomic(&sender.signing_pub, &signing_pub)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Add to in-memory pinned set so the TLS verifier trusts this cert.
+    // Keep the (currently unread) pinned set in step with disk — see
+    // `tls::PinnedCerts`. Authentication is the cert.fingerprint lookup above.
     state.pinned.add_der(cert_der.as_ref());
 
     Ok(Json(EnrollResponse {
@@ -295,8 +332,9 @@ fn push_blocking(
     part: u32,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // Identify the sender from the authenticated mTLS client cert (already
-    // verified as pinned at the TLS layer). O(senders) directory reads with no
+    // Identify the sender from the presented mTLS client cert. The TLS layer
+    // accepts any well-formed cert (see tls.rs) — this lookup IS the
+    // authentication. O(senders) directory reads with no
     // crypto — this replaces trial-verifying the manifest against every
     // enrolled key, which was an unauthenticated CPU-amplification DoS. The
     // manifest must then still verify against THIS sender's signing key below,
@@ -475,10 +513,11 @@ fn authed_sender(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
-/// Resolve the enrolled sender whose pinned cert fingerprint equals `fp_hex`.
-/// Directory reads only, no crypto — the mTLS layer already authenticated the
-/// cert, so this is a plain identity lookup, not an attacker-triggerable
-/// signature loop.
+/// Resolve the enrolled sender whose stored cert fingerprint equals `fp_hex`.
+/// This is the collector's only authentication check — the TLS verifier
+/// accepts any well-formed cert so that an enrolling sender can present its
+/// own. Directory reads only, no crypto, so it is not an attacker-triggerable
+/// signature loop. Do not simplify it away.
 fn find_sender_by_fingerprint(storage_dir: &std::path::Path, fp_hex: &str) -> Option<String> {
     // An empty presented fingerprint must never authenticate: a truncated write
     // or a half-finished enrollment leaves a blank cert.fingerprint, and blank
@@ -520,6 +559,38 @@ mod tests {
             enroll_secret: Arc::new(secret),
             collector_cert_pem: Arc::new("collector-cert".into()),
             collector_fingerprint_hex: Arc::new("fp".into()),
+        }
+    }
+
+    /// The gate must answer before the body is buffered. Proof: the body is
+    /// far over `max_upload_bytes`, so if the request reached `push_handler`'s
+    /// `Bytes` extractor at all the answer would be 413, not 401.
+    #[tokio::test]
+    async fn unauthenticated_push_is_rejected_before_the_body_is_read() {
+        use tower::ServiceExt;
+
+        let dir = tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.dir = dir.path().to_path_buf();
+        cfg.storage.max_upload_bytes = 16;
+
+        for uri in [
+            "/v1/sessions/s1/parts/0",
+            "/v1/sessions/s1/parts/0/privileges",
+        ] {
+            let req = axum::http::Request::post(uri)
+                .extension(PeerFingerprint(None))
+                .body(axum::body::Body::from(vec![0u8; 4096]))
+                .unwrap();
+            let resp = router(state_with(cfg.clone(), vec![7u8; 32]))
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri}: unauthenticated push must 401 before the body is read"
+            );
         }
     }
 
@@ -809,7 +880,11 @@ mod tests {
         cfg.storage.dir = dir.path().to_path_buf();
         cfg.storage.max_upload_bytes = 50; // authoritative, not axum's 2 MiB default
         // The TLS loop injects the peer fingerprint per connection; supply one
-        // here so the request reaches the body-limit layer.
+        // here, and enrol it, so the request clears the auth gate and reaches
+        // the body-limit layer (an unenrolled peer 401s before the body).
+        let sender = dir.path().join("senders/host-a");
+        std::fs::create_dir_all(&sender).unwrap();
+        std::fs::write(sender.join("cert.fingerprint"), "testfp").unwrap();
         let app = router(state_with(cfg, vec![0u8; 32]))
             .layer(Extension(PeerFingerprint(Some("testfp".into()))));
 

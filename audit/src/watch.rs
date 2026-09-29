@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use crate::analyze::{self, default_out};
 use crate::error::AuditError;
+use crate::events::PrivilegeEventsSidecar;
+use crate::manifest::Manifest;
 use crate::signing::KeyPair;
 
 pub struct WatchConfig {
@@ -111,9 +113,20 @@ fn scan_tree(cfg: &WatchConfig, key: &KeyPair, dir: &Path) {
 }
 
 fn handle_manifest(cfg: &WatchConfig, key: &KeyPair, manifest_path: &Path) {
-    // idempotent: skip if the sidecar already exists
-    if default_out(manifest_path).exists() {
-        return;
+    // idempotent, but an existing sidecar is a CLAIM, not proof: the recording
+    // dirs are group-writable, and a stub dropped next to a recording would
+    // otherwise suppress its analysis forever — invisibly, since neither hash
+    // chain links a sidecar that was never written. Skip only what verifies
+    // under our own key and names this recording; re-analyze anything else.
+    let out = default_out(manifest_path);
+    if out.exists() {
+        match verify_existing(&out, manifest_path, key) {
+            Ok(()) => return,
+            Err(e) => eprintln!(
+                "epitropos-audit: {} does not verify ({e}) — re-analyzing",
+                out.display()
+            ),
+        }
     }
     match analyze::run_once(manifest_path, &cfg.audit_log, key, &cfg.chain_head, None) {
         Ok(sc) => eprintln!(
@@ -127,5 +140,77 @@ fn handle_manifest(cfg: &WatchConfig, key: &KeyPair, manifest_path: &Path) {
             eprintln!("epitropos-audit: skip {}: {msg}", manifest_path.display())
         }
         Err(e) => eprintln!("epitropos-audit: {} failed: {e}", manifest_path.display()),
+    }
+}
+
+/// An existing sidecar we may skip: signed by us, over its own content, and
+/// about this very recording.
+fn verify_existing(out: &Path, manifest_path: &Path, key: &KeyPair) -> Result<(), AuditError> {
+    let sidecar = PrivilegeEventsSidecar::load_from(out)?;
+    sidecar.verify(&key.public_bytes())?;
+    let manifest = Manifest::load(manifest_path)?;
+    if sidecar.session_id != manifest.session_id || sidecar.part != manifest.part {
+        return Err(AuditError::Verify(format!(
+            "sidecar is for {}/{}, manifest is {}/{}",
+            sidecar.session_id, sidecar.part, manifest.session_id, manifest.part
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::GENESIS_PREV;
+    use tempfile::tempdir;
+
+    const MANIFEST: &str = concat!(
+        r#"{"session_id":"S1","part":0,"host":"h","boot_id":"b1","#,
+        r#""audit_session_id":42,"started":1712500000.0,"ended":1712500100.0}"#,
+    );
+
+    const AUDIT: &str = concat!(
+        "type=SYSCALL msg=audit(1712500007.100:500): arch=c000003e syscall=59 success=yes ",
+        "exit=0 auid=1000 uid=1000 euid=0 ses=42 comm=\"su\" exe=\"/usr/bin/su\" tty=pts0\n",
+        "type=EXECVE msg=audit(1712500007.100:500): argc=2 a0=\"su\" a1=\"-\"\n",
+    );
+
+    /// Anyone with write access to the recording dir can drop a well-formed but
+    /// unsigned sidecar. That must not suppress the real analysis.
+    #[test]
+    fn unverified_sidecar_does_not_suppress_analysis() {
+        let dir = tempdir().unwrap();
+        let manifest = dir.path().join("rec.manifest.json");
+        std::fs::write(&manifest, MANIFEST).unwrap();
+        let audit_log = dir.path().join("audit.log");
+        std::fs::write(&audit_log, AUDIT).unwrap();
+        let stub = format!(
+            concat!(
+                r#"{{"v":"epitropos-audit-events-v1","session_id":"S1","part":0,"#,
+                r#""audit_version":"0","audit_commit":"x","boot_id":"b1","#,
+                r#""audit_session_id":42,"analyzed_at":0.0,"events":[],"#,
+                r#""prev_events_hash":"{g}","this_events_hash":"{g}","#,
+                r#""key_id":"","signature":""}}"#,
+            ),
+            g = GENESIS_PREV
+        );
+        std::fs::write(default_out(&manifest), stub).unwrap();
+
+        let key = KeyPair::generate_to(&dir.path().join("k"), &dir.path().join("k.pub")).unwrap();
+        let cfg = WatchConfig {
+            recordings_dir: dir.path().to_path_buf(),
+            audit_log,
+            chain_head: dir.path().join("head.hash"),
+        };
+        handle_manifest(&cfg, &key, &manifest);
+
+        let sc = PrivilegeEventsSidecar::load_from(&default_out(&manifest)).unwrap();
+        sc.verify(&key.public_bytes())
+            .expect("stub replaced by a signed sidecar");
+        assert_eq!(
+            sc.events.len(),
+            1,
+            "the escalation must not stay suppressed"
+        );
     }
 }

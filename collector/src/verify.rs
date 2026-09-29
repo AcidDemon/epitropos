@@ -223,6 +223,59 @@ mod tests {
         m.signature = base64_encode(&sig);
     }
 
+    /// Pinned output of a REAL katagrapho run (commit 4f6ce8e), copied from
+    /// theatron-v2/backend/tests/verify.rs. Round-tripping against ourselves
+    /// cannot detect drift: this repo has no dependency edge to katagrapho, so
+    /// a field added to the canonical set upstream would first show up here as
+    /// every push failing "manifest content != this_manifest_hash". Fail in
+    /// CI instead.
+    const GOLDEN_MANIFEST_JSON: &str = r#"{
+  "v": "katagrapho-manifest-v1",
+  "session_id": "GOLD-1",
+  "part": 0,
+  "user": "root",
+  "host": "gold-host",
+  "boot_id": "11111111-2222-3333-4444-555555555555",
+  "audit_session_id": 1000,
+  "started": 1712500000.0,
+  "ended": 1788879866.141839,
+  "katagrapho_version": "0.3.0",
+  "katagrapho_commit": "4f6ce8e",
+  "epitropos_version": "0.1.0",
+  "epitropos_commit": "cafebab",
+  "recording_file": "GOLD-1.part0.kgv1",
+  "recording_size": 752,
+  "recording_sha256": "c0176a4b34de503d74656e9ac81af4a6dfb24e73e9ab84c8c0077d6d6aafe6fa",
+  "chunks": [],
+  "end_reason": "eof",
+  "exit_code": 0,
+  "prev_manifest_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "this_manifest_hash": "49088f4060065db8a23701434875e7c2f544bd46aae58716dca33f9d8fd55242",
+  "key_id": "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+  "signature": "9d1IJP8GoUCM63ka/EjrJc4FITzHZHKi+873CB3GoHdw1oLD/9UVD5LL3iRGtFpiYQy9y/JDfLusrhT9kWV7DA=="
+}"#;
+    const GOLDEN_SIGNING_PUB_HEX: &str =
+        "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+    const GOLDEN_THIS_MANIFEST_HASH: &str =
+        "49088f4060065db8a23701434875e7c2f544bd46aae58716dca33f9d8fd55242";
+
+    #[test]
+    fn golden_vector_matches_upstream() {
+        let m = parse_manifest(GOLDEN_MANIFEST_JSON.as_bytes()).unwrap();
+        assert_eq!(m.this_manifest_hash, GOLDEN_THIS_MANIFEST_HASH);
+        // Our canonicalization must reproduce katagrapho's digest byte-for-byte.
+        assert_eq!(
+            hex::encode(m.compute_hash().unwrap()),
+            GOLDEN_THIS_MANIFEST_HASH
+        );
+        let pub_bytes: [u8; 32] = hex::decode(GOLDEN_SIGNING_PUB_HEX)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        m.verify(&pub_bytes)
+            .expect("upstream signature must verify");
+    }
+
     #[test]
     fn valid_manifest_verifies() {
         let sk = fresh_signing_key();

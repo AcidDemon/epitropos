@@ -1,14 +1,18 @@
-//! TLS utilities and a custom ClientCertVerifier that pins client
-//! certificates by DER SHA-256 fingerprint.
+//! TLS utilities and a ClientCertVerifier that accepts any well-formed
+//! client cert, plus fingerprint helpers used by the HTTP layer.
 //!
-//! Security model:
+//! Security model — identity is enforced in the HTTP layer, NOT here:
 //! - `client_auth_mandatory = false` so the /v1/enroll endpoint works
 //!   without a client cert.
-//! - If a client cert IS presented, `verify_client_cert` checks its
-//!   fingerprint against the pinned set. Unknown certs are REJECTED at
-//!   the TLS layer — the handshake fails, no HTTP request is processed.
-//! - Push handlers additionally verify that a client cert WAS presented
-//!   (guaranteed to be pinned if it survived the verifier).
+//! - `verify_client_cert` accepts any well-formed cert. It has to: a
+//!   sender enrolls by presenting the very cert it is about to register,
+//!   which by definition is not yet known to the collector.
+//! - The accept loop hashes the presented peer cert and injects the
+//!   fingerprint into every request; the push routes reject a request
+//!   whose fingerprint is absent or not an enrolled sender, and enroll
+//!   requires the registered cert to equal the presented one.
+//! - So an unknown cert completes the handshake and is rejected with 401
+//!   by the HTTP gate. There is no handshake-level allowlist.
 //!
 //! TLS handshake signatures are delegated to ring via rustls's crypto
 //! provider, so we don't reimplement any signature math.
@@ -37,8 +41,12 @@ pub fn fingerprint_hex(der: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Shared pinned-cert fingerprint set. Updated by enrollment handler,
-/// read by the TLS verifier on every handshake.
+/// Shared enrolled-cert fingerprint set, populated at startup and on each
+/// enrollment. Nothing reads it: authentication is a `cert.fingerprint`
+/// lookup on disk in the HTTP gate, which is also what survives a restart.
+// ponytail: vestigial, kept only because `main.rs` still builds and threads it.
+// Upgrade path: drop the field from `AppState`/`server_config` and the
+// startup scan in `main.rs`, then delete this type.
 #[derive(Clone, Default, Debug)]
 pub struct PinnedCerts {
     inner: Arc<RwLock<HashSet<String>>>,
@@ -68,11 +76,12 @@ impl PinnedCerts {
     }
 }
 
-/// Custom client-cert verifier that checks fingerprints against a
-/// pinned set. Unknown certs are rejected at the TLS layer.
+/// Client-cert verifier that accepts any well-formed cert: a sender must be
+/// able to present a not-yet-enrolled cert in order to enroll it. Identity is
+/// enforced in the HTTP gate (see `server::router`), not here.
 ///
-/// If no client cert is offered (enrollment flow), the handshake
-/// succeeds — `client_auth_mandatory` returns false.
+/// If no client cert is offered the handshake still succeeds —
+/// `client_auth_mandatory` returns false — and the gate answers 401.
 #[derive(Debug)]
 pub struct PinnedClientVerifier {
     pinned: PinnedCerts,
@@ -155,9 +164,10 @@ impl ClientCertVerifier for PinnedClientVerifier {
 }
 
 /// Build a rustls `ServerConfig` that presents the collector's cert/key and
-/// requires client certs to be in the pinned set (`PinnedClientVerifier`).
-/// Client auth is offered but not mandatory so the enroll endpoint works
-/// without a cert; push handlers require the peer cert in the handler.
+/// offers — but does not require — client auth, so the enroll endpoint works
+/// without a cert. `PinnedClientVerifier` accepts any well-formed client cert;
+/// the push routes reject an unenrolled fingerprint with 401. `pinned` is
+/// unused, see `PinnedCerts`.
 pub fn server_config(
     cert_path: &Path,
     key_path: &Path,

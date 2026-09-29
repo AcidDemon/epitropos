@@ -43,19 +43,35 @@ pub fn analyze_recording(
         )));
     }
 
-    let mut matcher = SessionMatcher::new(
-        ctx.rules,
-        ctx.cfg.cooldown.per_rule_per_session_seconds,
-        ctx.cfg.context.before_chars,
-        ctx.cfg.context.after_chars,
-    );
+    // One matcher per stream, never one shared. On an interactive PTY each
+    // keystroke is an `in` record immediately followed by the tty's echo as an
+    // `out` record, so a single rolling buffer reads `ssuuddoo  llss` and
+    // `\bsudo\s+` never matches: turning record_input on would blind content
+    // detection instead of widening it.
+    //
+    // ponytail: two matchers means two cooldown maps, so an echoed command is
+    // reported once per stream. Sharing one cooldown and tagging each event
+    // with its stream needs an events-sidecar schema bump; do it then.
+    let new_matcher = || {
+        SessionMatcher::new(
+            ctx.rules,
+            ctx.cfg.cooldown.per_rule_per_session_seconds,
+            ctx.cfg.context.before_chars,
+            ctx.cfg.context.after_chars,
+        )
+    };
+    let mut out_matcher = new_matcher();
+    let mut in_matcher = new_matcher();
 
     let mut events: Vec<EventRecord> = Vec::new();
 
     iterate_records(recording_path, ctx.age_identity, |rec| {
-        if (rec.kind == "out" || rec.kind == "in")
-            && let Some(ref text) = rec.data
-        {
+        let matcher = match rec.kind.as_str() {
+            "out" => &mut out_matcher,
+            "in" => &mut in_matcher,
+            _ => return Ok(()),
+        };
+        if let Some(ref text) = rec.data {
             let hits = matcher.feed(rec.t, text);
             for h in hits {
                 if ctx.emit_journal {
@@ -122,4 +138,118 @@ pub fn sidecar_path_for(recording: &Path) -> PathBuf {
     let mut s = recording.as_os_str().to_os_string();
     s.push(".events.json");
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventsSidecar;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    /// Test-local base64 (events.rs has the production copy; the matching
+    /// decoder is decrypt.rs::decode_base64).
+    fn b64(bytes: &[u8]) -> String {
+        const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            let n = u32::from_be_bytes([0, chunk[0], b1, b2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPH[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// Write an age-encrypted kgv1 recording of `(kind, t, text)` records.
+    fn write_recording(
+        path: &Path,
+        recipient: &age::x25519::Recipient,
+        recs: &[(&str, f64, &str)],
+    ) {
+        let mut jsonl = String::new();
+        for (kind, t, text) in recs {
+            jsonl.push_str(&format!(
+                "{{\"kind\":\"{kind}\",\"t\":{t},\"b\":\"{}\"}}\n",
+                b64(text.as_bytes())
+            ));
+        }
+        let enc =
+            age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
+                .unwrap();
+        let mut buf = Vec::new();
+        let mut w = enc.wrap_output(&mut buf).unwrap();
+        w.write_all(jsonl.as_bytes()).unwrap();
+        w.finish().unwrap();
+        std::fs::write(path, buf).unwrap();
+    }
+
+    /// An interactive PTY interleaves each keystroke with its echo. Both
+    /// streams must stay readable: one shared buffer would spell `ssuuddoo`.
+    #[test]
+    fn echoed_typing_still_matches_when_input_is_recorded() {
+        let dir = tempdir().unwrap();
+        let identity = age::x25519::Identity::generate();
+        use age::secrecy::ExposeSecret;
+        let identity_str = identity.to_string().expose_secret().to_string();
+
+        let mut recs: Vec<(String, f64, String)> = Vec::new();
+        for (i, ch) in "sudo rm -rf /".chars().enumerate() {
+            let t = i as f64 * 0.1;
+            recs.push(("in".into(), t, ch.to_string()));
+            recs.push(("out".into(), t, ch.to_string()));
+        }
+        let recs: Vec<(&str, f64, &str)> = recs
+            .iter()
+            .map(|(k, t, d)| (k.as_str(), *t, d.as_str()))
+            .collect();
+        let recording = dir.path().join("session.cast.age");
+        write_recording(&recording, &identity.to_public(), &recs);
+
+        let rules_path = dir.path().join("rules.toml");
+        std::fs::write(
+            &rules_path,
+            "[[rules]]\nid = \"sudo\"\nseverity = \"high\"\ncategory = \"privilege\"\n\
+             description = \"sudo\"\npatterns = [\"\\\\bsudo\\\\s+\"]\n",
+        )
+        .unwrap();
+        let rules = RuleSet::load(&rules_path).unwrap();
+        let signing = KeyPair::generate_to(
+            &dir.path().join("signing.key"),
+            &dir.path().join("signing.pub"),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.storage.dir = dir.path().to_path_buf();
+        cfg.chain.head_path = dir.path().join("head.hash");
+        let ctx = AnalysisContext {
+            cfg: &cfg,
+            rules: &rules,
+            age_identity: &identity_str,
+            signing: &signing,
+            emit_journal: false,
+        };
+        let header = ManifestHeader {
+            session_id: "s1".into(),
+            user: "u".into(),
+            host: "h".into(),
+            part: 0,
+        };
+
+        let out = analyze_recording(&ctx, &recording, &header, false).unwrap();
+        let sc = EventsSidecar::load_from(&out).unwrap();
+        let hit = sc
+            .events
+            .iter()
+            .find(|e| e.rule_id == "sudo")
+            .unwrap_or_else(|| panic!("no sudo event in {:?}", sc.events));
+        assert_eq!(hit.matched_text, "sudo ");
+    }
 }

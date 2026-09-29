@@ -9,7 +9,6 @@ const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0";
 const DEFAULT_LISTEN_PORT: u16 = 8443;
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 1 << 30; // 1 GiB
 const DEFAULT_TOKEN_TTL_SECONDS: u64 = 900;
-const DEFAULT_MAX_PENDING_TOKENS: usize = 1000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,16 +104,11 @@ impl Default for Storage {
 pub struct Enrollment {
     #[serde(default = "Enrollment::default_ttl")]
     pub token_ttl_seconds: u64,
-    #[serde(default = "Enrollment::default_max_pending")]
-    pub max_pending_tokens: usize,
 }
 
 impl Enrollment {
     fn default_ttl() -> u64 {
         DEFAULT_TOKEN_TTL_SECONDS
-    }
-    fn default_max_pending() -> usize {
-        DEFAULT_MAX_PENDING_TOKENS
     }
 }
 
@@ -122,7 +116,6 @@ impl Default for Enrollment {
     fn default() -> Self {
         Self {
             token_ttl_seconds: Self::default_ttl(),
-            max_pending_tokens: Self::default_max_pending(),
         }
     }
 }
@@ -211,6 +204,18 @@ key = 1
 [storage]
 dir = "/tmp/foo"
 bogus = 1
+"#;
+        assert!(toml::from_str::<Config>(toml_str).is_err());
+    }
+
+    #[test]
+    fn rejects_unenforced_max_pending_tokens() {
+        // The knob was never read by anything (nothing counts or sweeps
+        // enrollments/pending/), and deny_unknown_fields makes operators
+        // believe a schema. Better a startup error than a silent lie.
+        let toml_str = r#"
+[enrollment]
+max_pending_tokens = 10
 "#;
         assert!(toml::from_str::<Config>(toml_str).is_err());
     }

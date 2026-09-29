@@ -228,14 +228,20 @@ in
       enable = mkOption {
         type = types.bool;
         default = false;
-        description = "Enable automatic shipping of recordings to a collector.";
-      };
+        description = ''
+          Enable the timer that ships recordings to a collector. The collector
+          address, its pinned certificate and the enrolment token are NOT set
+          here: they come from a one-time manual
 
-      collector = mkOption {
-        type = types.str;
-        default = "";
-        example = "nyx.tailnet:8443";
-        description = "Collector address and port.";
+            epitropos-forward enroll --collector HOST:PORT --token … \
+              --expect-fingerprint …
+
+          on the host, which writes them into /var/lib/epitropos-forward.
+          Until that has run, every push fails in the journal — there is
+          deliberately no module option mirroring the address, because a
+          setting that looks wired but is not is how an operator ends up
+          believing recordings are off-host when they are not.
+        '';
       };
 
       pushIntervalSeconds = mkOption {
@@ -432,14 +438,49 @@ in
       '';
     };
 
+    # The assertions above catch a null recipient and a path katagrapho would
+    # reject, but not the third shape: a perfectly acceptable /etc/age path that
+    # simply never gets provisioned. That host evaluates clean, boots green with
+    # every unit active, and — under the default closed policy — denies the
+    # first recorded login with nothing red to point at. Make it red at boot.
+    systemd.services.epitropos-recipient-check =
+      mkIf (cfg.encryption.enable && cfg.encryption.recipientFile != null)
+        {
+          description = "Verify the epitropos age recipient file is present";
+          wantedBy = [ "multi-user.target" ];
+          before = [ "sshd.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            # ponytail: existence + non-empty, as root. katagrapho reads the
+            # file as its own user, so this does not prove readability; if a
+            # mode/ACL mistake ever causes the same lockout, run the test under
+            # runuser -u <katagrapho's configured user> instead.
+            ExecStart = lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/test"
+              "-s"
+              recipientPath
+            ];
+          };
+        };
+
     systemd.tmpfiles.rules = [
       # setgid (2xxx) so root-written PAM stash files inherit proxyGroup and the
-      # proxy can group-read the handoff; owner-only (x700) so recorded users
-      # (all in proxyGroup) cannot traverse the dir to read another session's
-      # stash. The proxy accesses as owner (proxyUser), so no group-traverse is
-      # needed. Symlink-race writes are prevented by O_NOFOLLOW|O_EXCL in
-      # pam_epitropos.c, independent of this ownership.
-      "d /var/run/epitropos 2700 ${cfg.proxyUser} ${cfg.proxyGroup} -"
+      # proxy can group-read the handoff; no r or w for group/other so recorded
+      # users (all in proxyGroup) cannot list or drop files here — this dir holds
+      # the PAM stash and the session.<audit-session-id>.lock files that gate
+      # nesting detection (proxy/src/process.rs), and a user who could create one
+      # could pre-seed their own lock and be misdetected as nested, i.e.
+      # unrecorded. The proxy accesses as owner (proxyUser). Symlink-race writes
+      # are prevented by O_NOFOLLOW|O_EXCL in pam_epitropos.c, independent of
+      # this ownership.
+      # o+x, NOT the former 2700: /var/run is /run, so this rule and the parent
+      # of the live dir below are the same inode, and 2700 made /run/epitropos
+      # untraversable for everyone but the proxy — which silently emptied the
+      # live tap for theatron (its own user) and for the deliberately o+rx
+      # epitropos-live wrapper. x without r is traverse-only: reaching
+      # /run/epitropos/live still works, enumerating this dir does not.
+      "d /run/epitropos 2711 ${cfg.proxyUser} ${cfg.proxyGroup} -"
     ] ++ lib.optionals cfg.forward.enable [
       "d /var/lib/epitropos-forward 0750 epitropos-forward epitropos-forward -"
     ] ++ lib.optionals cfg.live.enable [

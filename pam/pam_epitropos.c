@@ -2,9 +2,21 @@
  * pam_epitropos — stash PAM session variables for epitropos.
  *
  * Writes PAM_RHOST, PAM_SERVICE, PAM_TTY, PAM_USER to a per-session
- * file at /var/run/epitropos/pam.<pid>.env during open_session.
- * Epitropos reads this file at startup (keyed by getppid()) to
- * populate the kgv1 recording header with real PAM fields.
+ * file at /var/run/epitropos/pam.<pid>.env during open_session. The
+ * consumer is proxy/src/auth_meta.rs (parse_pam_stash) — those key
+ * names are that parser's contract, so change them in both places.
+ *
+ * ponytail: DORMANT, and it must stay that way while the handoff is
+ * keyed on a pid. Nothing in flake.nix or the NixOS modules loads this
+ * module. pam_open_session runs in sshd's privileged monitor, but the
+ * reader looks up its own getppid(), which under privilege separation
+ * is the unprivileged session process: the pids differ, so every field
+ * would come back null — and after pid reuse a stale stash would stamp
+ * some *other* login's rhost into a header katagrapho then signs.
+ * Upgrade path: delete the file handoff and pass the values through
+ * pam_putenv(), which sshd exports into the session environment — no
+ * pid, no stale state, no shared directory — with auth_meta.rs reading
+ * them via env::var() before env::sanitize().
  *
  * Returns PAM_SUCCESS unconditionally — best-effort. If the write
  * fails, the session proceeds without PAM fields (same as before

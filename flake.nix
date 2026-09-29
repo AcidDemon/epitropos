@@ -224,6 +224,18 @@
 
           tests = craneLib.cargoTest (checkArgs // { cargoArtifacts = checkArtifacts; });
 
+          # pam/ is C, so cleanCargoSource filters it out of every check above:
+          # until this existed, nothing in the repo would have reported a
+          # compile error in a shared object that gets dlopen'd into the PAM
+          # stack as root. The Makefile's -Werror carries the rest.
+          pam-module = pkgs.stdenv.mkDerivation {
+            pname = "pam_epitropos";
+            version = "0.1.0";
+            src = ./pam;
+            buildInputs = [ pkgs.pam ];
+            installPhase = "install -Dm444 pam_epitropos.so $out/lib/security/pam_epitropos.so";
+          };
+
           vm-test = import ./tests/vm-proxy.nix {
             inherit pkgs;
             katagraphoFlake = katagrapho;

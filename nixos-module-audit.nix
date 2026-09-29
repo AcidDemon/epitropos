@@ -100,6 +100,12 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "suid-sgid-wrappers.service" "audit-rules-nixos.service" ];
       wants = [ "suid-sgid-wrappers.service" ];
+      # audit-rules-nixos.service flushes the WHOLE ruleset in ExecStopPost
+      # (`auditctl -e 0` then `auditctl -D`), so every nixos-rebuild that
+      # restarts it takes our watches with it. partOf restarts us with it, which
+      # closes the common case the recheck timer below would otherwise only
+      # notice up to 5 minutes later.
+      partOf = [ "audit-rules-nixos.service" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

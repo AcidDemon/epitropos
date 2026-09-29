@@ -8,13 +8,16 @@
 # <recording>.privileges.json capturing the escalation.
 #
 # NOTE ON THE MANIFEST: the feed consumes katagrapho's signed manifest purely as
-# a bridge table (it carries the (host, boot_id, audit_session_id) join tuple).
-# We hand-author that manifest here instead of driving epitropos's recorder,
-# because the recorder's shell exec is currently broken in this tree — an
-# unrelated upstream bug (a minimal epitropos+katagrapho config reproduces
-# "epitropos: shell failed to start: child process failed to exec", with no
-# audit feed involved). Standing in for the manifest keeps this test faithful to
-# what the feed actually reads while decoupling it from that bug.
+# a bridge table (it carries the (host, boot_id, audit_session_id) join tuple),
+# so this test hand-authors one instead of driving epitropos's recorder. The
+# recorder itself is covered by vm-proxy.nix, which records live sessions and
+# asserts their decrypted content.
+# ponytail: the hand-authored manifest is the ceiling — the join tuple comes
+# from a fixture this test wrote itself, so a drift in katagrapho's real field
+# names or types (audit_session_id as string vs number, boot_id formatting)
+# would break the feed in production with this check still green. Upgrade path:
+# record a real session as testuser here and hand the daemon katagrapho's own
+# manifest.
 { pkgs, katagraphoFlake, epitroposFlake }:
 let
   system = pkgs.stdenv.hostPlatform.system;

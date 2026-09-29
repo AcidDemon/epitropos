@@ -154,24 +154,30 @@ impl HookRunner {
 
 impl Drop for HookRunner {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.pipe_write);
-            let mut status: libc::c_int = 0;
-            let start = std::time::Instant::now();
-            let timeout = std::time::Duration::from_secs(5);
-            loop {
-                let ret = libc::waitpid(self.pid, &mut status, libc::WNOHANG);
-                if ret != 0 {
-                    break;
-                }
-                if start.elapsed() >= timeout {
-                    libc::kill(self.pid, libc::SIGKILL);
-                    libc::waitpid(self.pid, &mut status, 0);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+        unsafe { libc::close(self.pipe_write) };
+        wait_or_kill(self.pid, std::time::Duration::from_secs(5));
+    }
+}
+
+/// Reap `pid`, giving it `timeout` to exit on its own before SIGKILL.
+/// Returns false if it had to be killed. Never blocks forever: a child that
+/// is wedged (hung filesystem) or stopped (`kill -STOP`) must not pin the
+/// proxy, which still has teardown to do.
+fn wait_or_kill(pid: libc::pid_t, timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let mut status: libc::c_int = 0;
+    loop {
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != 0 {
+            return true;
         }
+        if start.elapsed() >= timeout {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -186,8 +192,10 @@ fn main() {
             std::process::exit(0);
         }
     }
+    // exit() outside run()'s scope: run() returns the shell's exit code so its
+    // locals (terminal guard, hook runner) get their destructors first.
     match run() {
-        Ok(()) => {}
+        Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("epitropos: {e}");
             std::process::exit(e.exit_code());
@@ -195,7 +203,7 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), EpitroposError> {
+fn run() -> Result<i32, EpitroposError> {
     process::sanitize_std_fds();
     process::verify_suid_context().map_err(EpitroposError::Privilege)?;
     let stashed_env = env::stash_shell_vars();
@@ -280,6 +288,7 @@ fn run() -> Result<(), EpitroposError> {
             Ok(v) => v,
             Err(reason) => {
                 return handle_startup_failure(fail_mode, &real_shell, &reason)
+                    .map(|()| 0)
                     .map_err(EpitroposError::from);
             }
         };
@@ -292,6 +301,7 @@ fn run() -> Result<(), EpitroposError> {
                 libc::close(pipe_write);
             }
             return handle_startup_failure(fail_mode, &real_shell, &reason)
+                .map(|()| 0)
                 .map_err(EpitroposError::from);
         }
     };
@@ -299,7 +309,9 @@ fn run() -> Result<(), EpitroposError> {
     let (cols, rows) = pty::get_terminal_size(0).unwrap_or((80, 24));
     let _ = pty::set_terminal_size(pty.master, cols, rows);
 
-    if !cfg.notice.text.is_empty() && unsafe { libc::isatty(1) } == 1 {
+    // Gate on the fd we actually write to: stdout may be redirected while the
+    // login still has a terminal on stderr, and the notice has to reach it.
+    if !cfg.notice.text.is_empty() && unsafe { libc::isatty(libc::STDERR_FILENO) } == 1 {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), cfg.notice.text.as_bytes());
     }
 
@@ -443,12 +455,21 @@ fn run() -> Result<(), EpitroposError> {
     // Commit any trailing records that hadn't yet crossed a chunk boundary.
     let _ = recorder.force_flush_chunk(&mut write_buf);
 
-    // _term_guard drops here, restoring the terminal if it was captured.
+    // Restore the terminal before the teardown messages below, or they print
+    // staircased in raw mode.
+    drop(_term_guard);
 
     unsafe { libc::close(pipe_write) };
-    unsafe {
-        let mut status: libc::c_int = 0;
-        libc::waitpid(kata_pid, &mut status, 0);
+    // Bounded: katagrapho can be wedged sealing the final part (full/hung
+    // filesystem) or stopped by the recorded user — it runs with their ruid.
+    // Blocking here would strand the utmp entry and, worse, hold the audit
+    // session flock, so the next login for that session id looks nested and
+    // runs unrecorded. 30s is generous for a final seal; past that the tail is
+    // already lost and the teardown below matters more.
+    if !wait_or_kill(kata_pid, std::time::Duration::from_secs(30)) {
+        eprintln!(
+            "epitropos: katagrapho did not exit within 30s; killed (final part may be truncated)"
+        );
     }
 
     if result.recording_failed {
@@ -461,7 +482,7 @@ fn run() -> Result<(), EpitroposError> {
     }
 
     utmp::remove_entry(&pty.slave_path, shell_pid);
-    // _session_lock OwnedFd drops here, releasing the flock automatically.
+    // _session_lock's OwnedFd drops when run() returns, releasing the flock.
 
     let end_reason = if result.recording_failed {
         "recording_failed"
@@ -486,7 +507,15 @@ fn run() -> Result<(), EpitroposError> {
         recorder.elapsed_secs(),
         result.shell_exit_code,
     );
-    std::process::exit(result.shell_exit_code);
+
+    // ponytail: LiveMirror::drop unlinks the mirror, but unlink/unlinkat are
+    // not in the seccomp allowlist (seccomp.rs), so dropping it here would get
+    // the proxy killed by the filter instead of exiting with the shell's code.
+    // Leak it; /run is tmpfs. Upgrade path: allow unlinkat in seccomp.rs, or
+    // add an age-based tmpfiles rule for /run/epitropos/live in nixos-module.nix.
+    std::mem::forget(extra);
+
+    Ok(result.shell_exit_code)
 }
 
 /// Resolve shell from argv0 symlink or config, validate against allowed shells.
@@ -520,27 +549,39 @@ pub const ALWAYS_CLOSED_GROUPS: &[&str] = &["root", "wheel", "sudo", "admin"];
 pub const ALWAYS_CLOSED_UIDS: &[u32] = &[0];
 
 fn resolve_fail_mode(policy: &config::FailPolicy, username: &str) -> FailMode {
+    resolve_fail_mode_with(policy, unsafe { libc::getuid() }, |group| {
+        process::user_in_group(username, group)
+    })
+}
+
+/// Group membership is injected so the precedence — which decides whether an
+/// unrecordable session is denied or handed an unrecorded shell — is testable
+/// without real host groups.
+fn resolve_fail_mode_with(
+    policy: &config::FailPolicy,
+    uid: u32,
+    in_group: impl Fn(&str) -> bool,
+) -> FailMode {
     // Hardcoded UID check first (belt and braces — uid 0 should never
     // reach this code path because verify_suid_context refuses to run
     // as root, but defense in depth is cheap).
-    let uid = unsafe { libc::getuid() };
     if ALWAYS_CLOSED_UIDS.contains(&uid) {
         return FailMode::Closed;
     }
     // Hardcoded group check.
     for group in ALWAYS_CLOSED_GROUPS {
-        if process::user_in_group(username, group) {
+        if in_group(group) {
             return FailMode::Closed;
         }
     }
     // Operator-configurable lists.
     for group in &policy.closed_for_groups {
-        if process::user_in_group(username, group) {
+        if in_group(group) {
             return FailMode::Closed;
         }
     }
     for group in &policy.open_for_groups {
-        if process::user_in_group(username, group) {
+        if in_group(group) {
             return FailMode::Open;
         }
     }
@@ -626,15 +667,120 @@ fn detect_command() -> Option<String> {
 mod fail_mode_tests {
     use super::*;
 
-    #[test]
-    fn hardcoded_group_list_includes_admin_identities() {
-        for grp in ["root", "wheel", "sudo", "admin"] {
-            assert!(ALWAYS_CLOSED_GROUPS.contains(&grp));
+    fn policy(default: FailMode, open: &[&str], closed: &[&str]) -> config::FailPolicy {
+        config::FailPolicy {
+            default,
+            open_for_groups: open.iter().map(|s| s.to_string()).collect(),
+            closed_for_groups: closed.iter().map(|s| s.to_string()).collect(),
         }
     }
 
+    /// Precedence, most binding first: hardcoded uids, hardcoded groups,
+    /// `closed_for_groups`, `open_for_groups`, `default`.
     #[test]
-    fn always_closed_uids_includes_zero() {
-        assert!(ALWAYS_CLOSED_UIDS.contains(&0));
+    fn fail_mode_precedence() {
+        let nobody = |_: &str| false;
+        let member = |name: &'static str| move |g: &str| g == name;
+
+        // uid 0 is closed however open the policy is.
+        assert_eq!(
+            resolve_fail_mode_with(&policy(FailMode::Open, &["wheel"], &[]), 0, nobody),
+            FailMode::Closed,
+            "uid 0"
+        );
+        // An operator cannot open up a hardcoded admin group.
+        assert_eq!(
+            resolve_fail_mode_with(
+                &policy(FailMode::Open, &["wheel"], &[]),
+                1000,
+                member("wheel")
+            ),
+            FailMode::Closed,
+            "wheel + open default"
+        );
+        // closed_for_groups outranks open_for_groups for a member of both.
+        assert_eq!(
+            resolve_fail_mode_with(
+                &policy(FailMode::Open, &["guests"], &["guests"]),
+                1000,
+                member("guests")
+            ),
+            FailMode::Closed,
+            "guests in both lists"
+        );
+        assert_eq!(
+            resolve_fail_mode_with(
+                &policy(FailMode::Closed, &["devs"], &[]),
+                1000,
+                member("devs")
+            ),
+            FailMode::Open,
+            "open_for_groups only"
+        );
+        // No group matches: the configured default decides.
+        assert_eq!(
+            resolve_fail_mode_with(
+                &policy(FailMode::Open, &["devs"], &["guests"]),
+                1000,
+                nobody
+            ),
+            FailMode::Open,
+            "default open"
+        );
+        assert_eq!(
+            resolve_fail_mode_with(
+                &policy(FailMode::Closed, &["devs"], &["guests"]),
+                1000,
+                nobody
+            ),
+            FailMode::Closed,
+            "default closed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    /// A child that never exits on its own must be killed and reaped, not
+    /// waited on forever.
+    #[test]
+    fn wait_or_kill_bounds_a_wedged_child() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Child: block until killed. Only async-signal-safe calls here.
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        let exited = wait_or_kill(pid, std::time::Duration::from_millis(100));
+        assert!(!exited, "expected the wedged child to be killed");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "wait_or_kill blocked for {:?}",
+            start.elapsed()
+        );
+        // Reaped: no child left to wait for.
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1,
+            "child was not reaped"
+        );
+    }
+
+    #[test]
+    fn wait_or_kill_reaps_a_child_that_exits_on_its_own() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert!(wait_or_kill(pid, std::time::Duration::from_secs(5)));
     }
 }

@@ -87,8 +87,14 @@ impl Recorder {
             shell,
             epitropos_version: env!("CARGO_PKG_VERSION"),
             epitropos_commit: env!("EPITROPOS_GIT_COMMIT"),
-            katagrapho_version: "track-b",
-            katagrapho_commit: "track-b",
+            // epitropos never runs `katagrapho --version`, so it cannot know
+            // these. The signed manifest carries the real values; anything
+            // stamped here is a guess that contradicts the sidecar and hides
+            // version skew behind a constant.
+            // ponytail: left empty rather than removed — dropping the two
+            // fields belongs in kgv1::HeaderFields.
+            katagrapho_version: "",
+            katagrapho_commit: "",
             audit_session_id: self.meta.audit_session_id,
             auth: &self.meta.auth,
         };
@@ -282,6 +288,10 @@ mod tests {
         assert_eq!(v["rows"], 24);
         assert_eq!(v["session_id"], "rec-001");
         assert_eq!(v["user"], "alice");
+        // The header must not assert a katagrapho version epitropos cannot
+        // know — the signed manifest is the only source for that.
+        assert_eq!(v["katagrapho_version"], "");
+        assert_eq!(v["katagrapho_commit"], "");
     }
 
     #[test]

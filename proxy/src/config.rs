@@ -279,6 +279,26 @@ impl Default for Live {
     }
 }
 
+impl Config {
+    fn validate(&self) -> Result<(), String> {
+        self.shell.validate()?;
+        // Fail closed: an enabled live mirror must have a recipient, or it would
+        // fall back to writing plaintext / fail obscurely at runtime.
+        if self.live.enabled && self.live.recipient_file.trim().is_empty() {
+            return Err("live.enabled = true requires live.recipient_file".to_string());
+        }
+        // Same for the archive recipient. An empty path reaches katagrapho as
+        // `--recipient-file ""`: the exec succeeds, so the proxy believes
+        // recording started, and katagrapho then exits — under the default
+        // fail-closed policy every login on the host dies a second in, with no
+        // config error to point at.
+        if self.encryption.enabled && self.encryption.recipient_file.trim().is_empty() {
+            return Err("encryption.enabled = true requires encryption.recipient_file".to_string());
+        }
+        Ok(())
+    }
+}
+
 const CONFIG_PATH: &str = "/etc/epitropos/config.toml";
 
 pub fn load() -> Result<Config, String> {
@@ -290,12 +310,7 @@ pub fn load_from(path: &str) -> Result<Config, String> {
         std::fs::read_to_string(path).map_err(|e| format!("cannot read config '{path}': {e}"))?;
     let cfg: Config =
         toml::from_str(&contents).map_err(|e| format!("invalid config '{path}': {e}"))?;
-    cfg.shell.validate()?;
-    // Fail closed: an enabled live mirror must have a recipient, or it would
-    // fall back to writing plaintext / fail obscurely at runtime.
-    if cfg.live.enabled && cfg.live.recipient_file.trim().is_empty() {
-        return Err("live.enabled = true requires live.recipient_file".to_string());
-    }
+    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -398,6 +413,46 @@ default = "open"
         assert!(cfg.fail_policy.closed_for_groups.is_empty());
 
         assert_eq!(cfg.hooks.on_recording_failure, "");
+    }
+
+    /// An enabled recipient-consuming section with no recipient path must be a
+    /// config error, not a host-wide lockout an hour later: an empty path is
+    /// handed to katagrapho as `--recipient-file ""`, which execs fine and then
+    /// exits, killing every recorded login under the fail-closed default.
+    #[test]
+    fn enabled_encryption_without_recipient_is_rejected() {
+        let base = r#"
+[general]
+katagrapho_path = "/usr/bin/katagrapho"
+
+[shell]
+default = "/bin/sh"
+
+[fail_policy]
+default = "closed"
+"#;
+        let with = |section: &str| {
+            toml::from_str::<Config>(&format!("{base}{section}"))
+                .expect("should parse")
+                .validate()
+        };
+
+        assert_eq!(
+            with("[encryption]\nenabled = true\n").unwrap_err(),
+            "encryption.enabled = true requires encryption.recipient_file"
+        );
+        assert_eq!(
+            with("[encryption]\nenabled = true\nrecipient_file = \"   \"\n").unwrap_err(),
+            "encryption.enabled = true requires encryption.recipient_file"
+        );
+        // The live mirror's recipient is under the same rule.
+        assert_eq!(
+            with("[encryption]\n\n[live]\nenabled = true\n").unwrap_err(),
+            "live.enabled = true requires live.recipient_file"
+        );
+        // Disabled needs no recipient; enabled with one is fine.
+        assert!(with("[encryption]\n").is_ok());
+        assert!(with("[encryption]\nenabled = true\nrecipient_file = \"/etc/r.txt\"\n").is_ok());
     }
 
     #[test]

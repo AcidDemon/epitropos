@@ -93,9 +93,8 @@ fn drain_pty(
             break;
         }
         let data = &buf[..n as usize];
-        if let Err(WriteError::BrokenPipe) = write_all_fd(user_stdout, data) {
-            break;
-        }
+        // Record before forwarding, so a read that the writer rejects never
+        // reaches the user. See the note in `run`'s POLLIN branch.
         if !*recording_failed {
             match recorder.write_output(writer, data) {
                 Ok(_) => {
@@ -104,8 +103,12 @@ fn drain_pty(
                 Err(e) => {
                     *recording_failed = true;
                     *failure_reason = Some(e);
+                    break;
                 }
             }
+        }
+        if let Err(WriteError::BrokenPipe) = write_all_fd(user_stdout, data) {
+            break;
         }
     }
 }
@@ -292,9 +295,11 @@ pub fn run(
                 break 'event_loop;
             }
             let data = &buf[..n as usize];
-            if let Err(WriteError::BrokenPipe) = write_all_fd(cfg.user_stdout, data) {
-                break 'event_loop;
-            }
+            // Hand the read to the recorder BEFORE showing it to the user. The
+            // other order leaks the final read of every session that ends on a
+            // recording failure — up to 64 KiB the user saw and no recording
+            // ever will — and the recorded user can force that deterministically
+            // by stalling katagrapho until the buffer cap trips.
             if !recording_failed {
                 if rate_limiter.check(data.len()) {
                     match recorder.write_output(writer, data) {
@@ -314,6 +319,9 @@ pub fn run(
                 {
                     let _ = recorder.maybe_flush_chunk(writer);
                 }
+            }
+            if let Err(WriteError::BrokenPipe) = write_all_fd(cfg.user_stdout, data) {
+                break 'event_loop;
             }
         }
 
@@ -431,6 +439,93 @@ mod tests {
         let mut fds: [RawFd; 2] = [-1, -1];
         assert!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0);
         (fds[0], fds[1])
+    }
+
+    /// No byte may reach the user that the recorder rejected. With the writer
+    /// already unusable, the one PTY read the loop makes must fail the
+    /// recording and be forwarded nowhere — not shown first and recorded never.
+    #[test]
+    fn output_the_recorder_rejects_never_reaches_the_user() {
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+
+        let (stdin_r, stdin_w) = pipe();
+        let (pty_r, pty_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+
+        // One read's worth of PTY output, large enough that its base64 record
+        // overruns FlushBuffer's 64 KiB capacity and forces a flush.
+        let payload = vec![b'x'; 50_000];
+        assert_eq!(
+            unsafe {
+                libc::write(
+                    pty_w,
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                )
+            },
+            payload.len() as isize
+        );
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: sink_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = Recorder::new(
+            Metadata {
+                hostname: "test".into(),
+                boot_id: String::new(),
+                audit_session_id: None,
+                recording_id: "t".into(),
+                user: "t".into(),
+                auth: Default::default(),
+            },
+            Chunk {
+                max_bytes: usize::MAX,
+                max_messages: u64::MAX,
+                max_seconds: f64::MAX,
+            },
+        );
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        // An fd nobody opened: the flush fails EBADF, so the very first
+        // write_output errors out.
+        let mut writer = FlushBuffer::new(9999, 3600);
+        let mut extra = std::io::sink();
+
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        assert!(
+            result.recording_failed,
+            "writer error must fail the session"
+        );
+
+        let mut seen = [0u8; 4096];
+        let n = unsafe { libc::read(sink_r, seen.as_mut_ptr() as *mut libc::c_void, seen.len()) };
+        assert!(
+            n <= 0,
+            "{n} bytes of unrecorded PTY output were forwarded to the user"
+        );
+
+        std::mem::forget(signals);
+        for fd in [stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
     }
 
     /// A shell that ignores SIGTERM must still be killed and reaped, and the

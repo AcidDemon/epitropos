@@ -283,6 +283,9 @@ in
 
   config = mkIf cfg.enable {
 
+    # Enrolment is mandatory and manual, so the CLI has to be reachable.
+    environment.systemPackages = [ cfg.package ];
+
     assertions = [
       {
         assertion = config.services.katagrapho.enable or false;
@@ -493,6 +496,8 @@ in
 
     systemd.services.epitropos-forward-push = lib.mkIf cfg.forward.enable {
       description = "Ship session recordings to collector";
+      # Skip until enrolled, rather than failing on every tick from first boot.
+      unitConfig.ConditionPathExists = "/var/lib/epitropos-forward/collector.pem";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/epitropos-forward push --once";

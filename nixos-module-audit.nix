@@ -82,6 +82,8 @@ in
 
   config = mkIf cfg.enable {
 
+    environment.systemPackages = [ cfg.package ];
+
     # (1) THE EVENT SOURCE — none exists in epitropos otherwise. Watch execution
     # of the privilege tools; each fires SYSCALL(+EXECVE) records carrying ses=
     # (== the recording's audit_session_id). NixOS wraps setuid binaries under

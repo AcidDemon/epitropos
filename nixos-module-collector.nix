@@ -84,6 +84,9 @@ in
 
   config = mkIf cfg.enable {
 
+    # enroll/list/revoke/verify are the operator's only interface to the store.
+    environment.systemPackages = [ cfg.package ];
+
     users.users.epitropos-collector = {
       isSystemUser = true;
       group = "epitropos-collector";

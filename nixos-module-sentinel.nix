@@ -106,8 +106,9 @@ in
 
     rules = mkOption {
       type = types.listOf rule;
-      default = import ./sentinel-rules.nix;
-      defaultText = lib.literalExpression "import ./sentinel-rules.nix";
+      # one file for the module and for the sentinel's own tests
+      default = (builtins.fromTOML (builtins.readFile ./sentinel/default-rules.toml)).rules;
+      defaultText = lib.literalExpression "the rules in sentinel/default-rules.toml";
       description = ''
         The rule set. The default covers the usual suspects; replace it to take
         full control, or leave it and add to {option}`extraRules`.

@@ -1,0 +1,92 @@
+# The rule set services.epitropos-sentinel ships by default.
+#
+# Patterns are Rust regexes matched against session output: what was typed, as
+# echoed, and what was printed. Two habits keep them from firing on output that
+# merely mentions a command:
+#   - `[ \t]+`, not `\s+`: an argument is on the same line as its command.
+#   - an argument is required where the bare word is common in listings.
+# A rule that fires on ordinary admin work trains people to ignore the score.
+
+[[rules]]
+id = "priv_esc_sudo_su"
+severity = "high"
+category = "privilege_escalation"
+description = "User invoked sudo, su, or doas"
+patterns = [
+  '\bsudo[ \t]+\S',
+  '\bsu[ \t]+-',
+  '\bdoas[ \t]+\S',
+]
+
+[[rules]]
+id = "sensitive_file_read"
+severity = "high"
+category = "data_access"
+description = "Read of a known-sensitive file"
+patterns = [
+  '\b(cat|less|more|head|tail)[ \t]+/etc/shadow\b',
+  '\b(cat|less|more)[ \t]+/etc/sudoers\b',
+  '\b(cat|less|more)[ \t]+\S*\.ssh/id_(rsa|ed25519|ecdsa)\b',
+]
+
+[[rules]]
+id = "reverse_shell"
+severity = "critical"
+category = "c2"
+description = "Reverse shell pattern"
+patterns = [
+  '\bnc(at)?[ \t]+(-\w+[ \t]+)*-e[ \t]+\S',
+  'bash[ \t]+-i[ \t]+>&[ \t]*/dev/tcp/',
+]
+
+[[rules]]
+id = "download_to_shell"
+severity = "critical"
+category = "malware_download"
+description = "Download piped straight into an interpreter"
+patterns = [
+  '\b(curl|wget)[ \t]+[^|\r\n]*\|[ \t]*(sudo[ \t]+)?(bash|sh|zsh|python3?)\b',
+]
+
+[[rules]]
+id = "base64_to_shell"
+severity = "high"
+category = "obfuscation"
+description = "Base64-decoded text executed"
+patterns = [
+  'base64[ \t]+(-d|--decode)[^|\r\n]*\|[ \t]*(bash|sh|zsh)\b',
+]
+
+[[rules]]
+id = "audit_tampering"
+severity = "critical"
+category = "defense_evasion"
+description = "Audit or logging switched off, or shell history wiped"
+patterns = [
+  'systemctl[ \t]+(stop|disable|mask)[ \t]+(auditd|systemd-journald|rsyslog)\b',
+  '\bauditctl[ \t]+-e[ \t]*0\b',
+  '\bhistory[ \t]+-c\b',
+  '\bunset[ \t]+HISTFILE\b',
+]
+
+[[rules]]
+id = "permission_weakening"
+severity = "medium"
+category = "defense_evasion"
+description = "World-writable mode, or ownership change under /etc"
+patterns = [
+  '\bchmod[ \t]+(-R[ \t]+)?0?777\b',
+  '\bchown[ \t]+(-R[ \t]+)?\S+[ \t]+/etc/',
+]
+
+[[rules]]
+id = "account_change"
+severity = "medium"
+category = "persistence"
+description = "Local account or authorised key changed"
+patterns = [
+  '\b(useradd|usermod|userdel|adduser|deluser)[ \t]+\S',
+  # the command with a user name, not a path that ends in "passwd"
+  '(^|[^/\w.-])passwd[ \t]+[A-Za-z_][\w.-]*',
+  '>>?[ \t]*\S*authorized_keys\b',
+]

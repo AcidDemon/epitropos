@@ -38,6 +38,19 @@ impl FlushBuffer {
         !self.buf.is_empty() && self.last_flush.elapsed().as_secs() >= self.latency_secs
     }
 
+    /// How long the event loop may sleep before the next flush is due, as a
+    /// `poll` timeout in milliseconds: -1 (no limit) while nothing is buffered.
+    /// Never under 50 ms, so a sink that keeps refusing the flush is retried at
+    /// that pace instead of in a tight loop.
+    pub fn poll_timeout_ms(&self) -> libc::c_int {
+        if self.buf.is_empty() {
+            return -1;
+        }
+        let due = std::time::Duration::from_secs(self.latency_secs);
+        let left = due.saturating_sub(self.last_flush.elapsed());
+        left.as_millis().clamp(50, 3_600_000) as libc::c_int + 1
+    }
+
     #[allow(dead_code)]
     pub fn is_broken(&self) -> bool {
         self.broken

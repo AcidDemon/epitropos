@@ -101,7 +101,8 @@ impl Write for JournaldWriter {
         let msg = String::from_utf8_lossy(buf);
         for line in msg.lines() {
             if !line.is_empty() {
-                eprintln!("<6>{}: {line}", self.identifier);
+                // not eprintln!: it panics once the client has closed stderr
+                crate::log::to_stderr(&format!("<6>{}: {line}\n", self.identifier));
             }
         }
         Ok(buf.len())
@@ -305,6 +306,46 @@ mod tests {
             !framed.windows(secret.len()).any(|w| w == secret),
             "session content must not appear in cleartext in the mirror"
         );
+    }
+
+    /// Dropping the mirror under the real seccomp filter must remove the file
+    /// and leave the process alive. The filter cannot be undone, so the check
+    /// runs in a copy of this test binary: the child re-enters this test with
+    /// the variable set, installs the filter, drops the mirror and exits 0. A
+    /// syscall the filter does not allow would kill it with SIGSYS instead.
+    #[test]
+    fn mirror_is_removed_under_the_seccomp_filter() {
+        const VAR: &str = "EPITROPOS_TEST_MIRROR_UNDER_SECCOMP";
+        if let Ok(path) = std::env::var(VAR) {
+            let recipient = age::x25519::Identity::generate().to_public().to_string();
+            let mut m = LiveMirror::create(std::path::Path::new(&path), &recipient).unwrap();
+            m.write_all(b"{\"kind\":\"out\"}\n").unwrap();
+            // proof for the parent that this branch ran at all
+            std::fs::write(format!("{path}.ran"), b"").unwrap();
+            crate::seccomp::install_filter();
+            drop(m);
+            unsafe { libc::_exit(0) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.age");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::mirror_is_removed_under_the_seccomp_filter",
+            ])
+            .env(VAR, &path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the proxy would die removing its mirror: {status}"
+        );
+        assert!(
+            dir.path().join("s.age.ran").exists(),
+            "the child never ran the test: has it been renamed?"
+        );
+        assert!(!path.exists(), "the mirror was left behind");
     }
 
     #[test]

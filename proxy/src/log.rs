@@ -77,7 +77,16 @@ fn stderr_is_tty() -> bool {
 /// dimmed with bold keys; off a TTY it is emitted plain so captured output
 /// stays clean.
 fn emit_block(title: &str, pairs: &[(&str, String)]) {
-    eprint!("{}", render_block(title, pairs, stderr_is_tty()));
+    to_stderr(&render_block(title, pairs, stderr_is_tty()));
+}
+
+/// Write to stderr and ignore failure. Not `eprint!`: that panics when stderr
+/// is gone, which is the normal state of affairs once the client has
+/// disconnected, and the proxy is built to abort on panic — it would die in the
+/// middle of its teardown.
+pub fn to_stderr(text: &str) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 fn render_block(title: &str, pairs: &[(&str, String)], styled: bool) -> String {

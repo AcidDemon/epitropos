@@ -452,6 +452,13 @@ fn run() -> Result<i32, EpitroposError> {
         &mut extra,
     );
 
+    // The session is over: remove the live mirror, which is how a viewer learns
+    // of it. First thing, so nothing in the teardown below can leave it behind.
+    // LiveMirror::drop unlinks the file, and seccomp.rs allows exactly that
+    // syscall. A proxy that is SIGKILLed never gets here; its mirror stays
+    // until /run is cleared.
+    drop(extra);
+
     // Commit any trailing records that hadn't yet crossed a chunk boundary.
     let _ = recorder.force_flush_chunk(&mut write_buf);
 
@@ -467,14 +474,14 @@ fn run() -> Result<i32, EpitroposError> {
     // runs unrecorded. 30s is generous for a final seal; past that the tail is
     // already lost and the teardown below matters more.
     if !wait_or_kill(kata_pid, std::time::Duration::from_secs(30)) {
-        eprintln!(
-            "epitropos: katagrapho did not exit within 30s; killed (final part may be truncated)"
+        log::to_stderr(
+            "epitropos: katagrapho did not exit within 30s; killed (final part may be truncated)\n",
         );
     }
 
     if result.recording_failed {
         let reason = result.failure_reason.as_deref().unwrap_or("unknown");
-        eprintln!("epitropos: recording failed: {reason}");
+        log::to_stderr(&format!("epitropos: recording failed: {reason}\n"));
         log::recording_interrupted(&session_id, &user.username, reason, recorder.elapsed_secs());
         if let Some(ref runner) = hook_runner {
             runner.trigger(reason);
@@ -507,13 +514,6 @@ fn run() -> Result<i32, EpitroposError> {
         recorder.elapsed_secs(),
         result.shell_exit_code,
     );
-
-    // ponytail: LiveMirror::drop unlinks the mirror, but unlink/unlinkat are
-    // not in the seccomp allowlist (seccomp.rs), so dropping it here would get
-    // the proxy killed by the filter instead of exiting with the shell's code.
-    // Leak it; /run is tmpfs. Upgrade path: allow unlinkat in seccomp.rs, or
-    // add an age-based tmpfiles rule for /run/epitropos/live in nixos-module.nix.
-    std::mem::forget(extra);
 
     Ok(result.shell_exit_code)
 }

@@ -36,6 +36,12 @@ pkgs.testers.nixosTest {
         recipientFile = pkgs.writeText "test-recipients" testPubKey;
       };
       recordUsers = [ "testuser" ];
+      # Every session below also writes a live mirror, so its removal at
+      # session end runs under the proxy's real seccomp filter.
+      live = {
+        enable = true;
+        recipientFile = pkgs.writeText "test-live-recipient" testPubKey;
+      };
       shell.default = "/run/current-system/sw/bin/bash";
       failPolicy.default = "closed";
     };
@@ -183,6 +189,35 @@ pkgs.testers.nixosTest {
     )
     assert "PROXY-HIDDEN" in hidden, "recorded shell can see the proxy pid"
     assert "WRITER-HIDDEN" in hidden, "recorded shell can see the katagrapho pid"
+
+    # ------------------------------------------------------------------
+    # Session end. The live mirror goes when the session does, removing it
+    # does not get the proxy killed by its own seccomp filter, and a client
+    # that closes its input or disappears does not leave a proxy behind.
+    # ------------------------------------------------------------------
+    with subtest("a session ends cleanly and leaves nothing behind"):
+        # Every session so far has ended: no mirror may be left.
+        server.succeed('test -z "$(ls /run/epitropos/live)"')
+
+        # The proxy still exits with the shell's status after removing its mirror.
+        status, _ = server.execute("${ssh} 'exit 7'")
+        assert status == 7, f"exit status was {status}, not the shell's 7"
+
+        # An open session has a mirror ...
+        server.succeed("nohup ${ssh} 'exec sleep 600' >/dev/null 2>&1 &")
+        server.wait_until_succeeds("ls /run/epitropos/live/*.age", timeout=30)
+        # ... and when the client goes away, the session ends instead of the
+        # proxy waiting on a shell nobody is attached to.
+        server.succeed("pkill -f 'ssh -i /tmp/test-key'")
+        server.wait_until_fails("pgrep -x epitropos", timeout=30)
+        server.wait_until_fails("pgrep -u testuser -x sleep", timeout=30)
+        server.succeed('test -z "$(ls /run/epitropos/live)"')
+
+        # Input closed from the start: a command that reads it sees EOF, the
+        # rest still runs, and its output arrives.
+        out = server.succeed("timeout 30 ${ssh} 'cat; echo after-eof' </dev/null")
+        assert "after-eof" in out, f"output after EOF was lost: {out!r}"
+        server.wait_until_fails("pgrep -x epitropos", timeout=30)
 
     # ------------------------------------------------------------------
     # F1: recording failure kills the session (fail-closed), partial

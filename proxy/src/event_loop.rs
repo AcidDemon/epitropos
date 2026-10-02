@@ -24,8 +24,9 @@ pub struct LoopResult {
     pub recording_failed: bool,
     pub failure_reason: Option<String>,
     /// The loop ended because we caught SIGTERM/SIGINT/SIGHUP and forwarded
-    /// it, not because the shell exited on its own. Drives `end_reason` in
-    /// the audit trail — without it a killed session is journalled as "eof".
+    /// it, or because the client went away and we hung the shell up ourselves,
+    /// not because the shell exited on its own. Drives `end_reason` in the
+    /// audit trail — without it a killed session is journalled as "eof".
     pub terminated_by_signal: bool,
 }
 
@@ -75,29 +76,48 @@ fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Drain all available output from `pty_master` and forward it to `user_stdout`
-/// and the recorder, used before breaking on POLLHUP.
-#[allow(clippy::collapsible_if)]
+/// Forward what is already queued on `pty_master` to `user_stdout`, the
+/// recorder and the live mirror. Used when the session is ending — the PTY hung
+/// up, or the shell was reaped — so its last output is not dropped.
+///
+/// Never waits: the master is a blocking fd, and after the shell is gone a
+/// background job can still hold the slave open.
+///
+/// ponytail: stops after 1 MiB. A PTY queues far less than that; the cap only
+/// matters for a background job that keeps writing after the shell has exited.
+#[allow(clippy::collapsible_if, clippy::too_many_arguments)]
 fn drain_pty(
     pty_master: RawFd,
     user_stdout: RawFd,
     writer: &mut FlushBuffer,
     recorder: &Recorder,
+    extra: &mut dyn std::io::Write,
     recording_failed: &mut bool,
     failure_reason: &mut Option<String>,
 ) {
     let mut buf = [0u8; 65536];
-    loop {
+    let mut drained = 0usize;
+    while drained < 1 << 20 {
+        let mut ready = libc::pollfd {
+            fd: pty_master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut ready, 1, 0) } <= 0 || ready.revents & libc::POLLIN == 0 {
+            break;
+        }
         let n = unsafe { libc::read(pty_master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n <= 0 {
             break;
         }
         let data = &buf[..n as usize];
+        drained += data.len();
         // Record before forwarding, so a read that the writer rejects never
         // reaches the user. See the note in `run`'s POLLIN branch.
         if !*recording_failed {
             match recorder.write_output(writer, data) {
-                Ok(_) => {
+                Ok(bytes) => {
+                    let _ = recorder.write_raw(extra, &bytes);
                     let _ = recorder.maybe_flush_chunk(writer);
                 }
                 Err(e) => {
@@ -110,6 +130,21 @@ fn drain_pty(
         if let Err(WriteError::BrokenPipe) = write_all_fd(user_stdout, data) {
             break;
         }
+    }
+}
+
+/// Tell the shell its input has ended, the way a terminal does: the EOF
+/// character, which only means that while the line discipline is canonical.
+///
+/// ponytail: a closed pipe reports EOF to every read, a terminal's EOF
+/// character ends exactly one (and after an unfinished line the first only
+/// flushes it). A batch is queued, so the next 1024 reads see EOF; a reader
+/// that has put the terminal in raw mode sees none. The real fix is to give the
+/// shell a pipe as fd 0 when the proxy's own input is not a terminal.
+fn send_eof(pty_master: RawFd) {
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(pty_master, &mut t) } == 0 && t.c_lflag & libc::ICANON != 0 {
+        let _ = write_all_fd(pty_master, &[t.c_cc[libc::VEOF]; 1024]);
     }
 }
 
@@ -170,7 +205,8 @@ pub fn run(
     let mut shell_exited = false;
     let mut terminated_by_signal = false;
 
-    // pollfds[0] = user_stdin, pollfds[1] = pty_master, pollfds[2] = signal_pipe
+    // pollfds[0] = user_stdin, pollfds[1] = pty_master, pollfds[2] = signal_pipe,
+    // pollfds[3] = user_stdout, watched for errors only
     let mut pollfds = [
         libc::pollfd {
             fd: cfg.user_stdin,
@@ -187,7 +223,14 @@ pub fn run(
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: cfg.user_stdout,
+            events: 0,
+            revents: 0,
+        },
     ];
+    // What poll reports for an fd whether or not it was asked for.
+    const GONE: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
 
     'event_loop: loop {
         // Reset revents before polling.
@@ -195,7 +238,16 @@ pub fn run(
             pfd.revents = 0;
         }
 
-        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        // Wake up for the flush deadline too. Buffered records must reach the
+        // recorder within the configured latency even when the session then
+        // goes quiet; an idle shell produces no event to flush on.
+        let ret = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                writer.poll_timeout_ms(),
+            )
+        };
 
         if ret < 0 {
             let err = std::io::Error::last_os_error();
@@ -256,18 +308,33 @@ pub fn run(
             }
 
             if shell_exited || terminated_by_signal {
+                // The shell's exit and its last output often arrive together.
+                // This branch runs first, so take the output before leaving or
+                // it is neither shown nor recorded.
+                if shell_exited && !recording_failed {
+                    drain_pty(
+                        cfg.pty_master,
+                        cfg.user_stdout,
+                        writer,
+                        recorder,
+                        extra,
+                        &mut recording_failed,
+                        &mut failure_reason,
+                    );
+                }
                 break 'event_loop;
             }
         }
 
         // --- PTY master (pollfds[1]) ---
         // Check POLLHUP before POLLIN so we can drain and then break.
-        if pollfds[1].revents & libc::POLLHUP != 0 {
+        if pollfds[1].revents & GONE != 0 {
             drain_pty(
                 cfg.pty_master,
                 cfg.user_stdout,
                 writer,
                 recorder,
+                extra,
                 &mut recording_failed,
                 &mut failure_reason,
             );
@@ -321,11 +388,31 @@ pub fn run(
                 }
             }
             if let Err(WriteError::BrokenPipe) = write_all_fd(cfg.user_stdout, data) {
+                // The client is gone, as in the stdout check below.
+                unsafe {
+                    libc::kill(-cfg.shell_pid, libc::SIGHUP);
+                }
+                terminated_by_signal = true;
                 break 'event_loop;
             }
         }
 
+        // --- User stdout (pollfds[3]) ---
+        // Nobody is left to show the session to: the client's side of our
+        // output is closed. Hang the shell up, as the terminal it no longer has
+        // would have, and let the teardown below make sure it dies.
+        // (Not POLLNVAL: an fd that was never open is not a client that left.)
+        if pollfds[3].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            unsafe {
+                libc::kill(-cfg.shell_pid, libc::SIGHUP);
+            }
+            terminated_by_signal = true;
+            break 'event_loop;
+        }
+
         // --- User stdin (pollfds[0]) ---
+        let mut stdin_closed =
+            pollfds[0].revents & libc::POLLIN == 0 && pollfds[0].revents & GONE != 0;
         if pollfds[0].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 65536];
             let n = unsafe {
@@ -335,10 +422,6 @@ pub fn run(
                     buf.len(),
                 )
             };
-            if n == 0 {
-                // EOF / user disconnected.
-                break 'event_loop;
-            }
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -347,8 +430,15 @@ pub fn run(
                 break 'event_loop;
             }
             let data = &buf[..n as usize];
-            let _ = write_all_fd(cfg.pty_master, data);
-            if cfg.record_input && !recording_failed && rate_limiter.check(data.len()) {
+            stdin_closed = data.is_empty();
+            if !data.is_empty() {
+                let _ = write_all_fd(cfg.pty_master, data);
+            }
+            if !data.is_empty()
+                && cfg.record_input
+                && !recording_failed
+                && rate_limiter.check(data.len())
+            {
                 match recorder.write_input(writer, data) {
                     Ok(bytes) => {
                         let _ = recorder.write_raw(extra, &bytes);
@@ -361,6 +451,16 @@ pub fn run(
                     }
                 }
             }
+        }
+        if stdin_closed {
+            // The input has ended; the session has not. `ssh host cmd </dev/null`
+            // closes it at once and still wants the output and the exit status,
+            // so keep relaying until the shell is done. Stop polling the fd — a
+            // hung-up pipe is permanently ready, and polling it spins a core for
+            // as long as the session lives — and pass the EOF on so a shell that
+            // is reading its input finishes too.
+            pollfds[0].fd = -1;
+            send_eof(cfg.pty_master);
         }
 
         if writer.should_flush() {
@@ -432,6 +532,10 @@ mod tests {
     use crate::config::{Chunk, RateLimitAction};
     use crate::signals::{SIGCHLD_RECEIVED, SIGTERM_RECEIVED, SIGWINCH_RECEIVED, SignalState};
     use std::sync::atomic::Ordering;
+
+    // The signal flags are process-wide; tests that set them take turns, with
+    // the tests in signals.rs too.
+    use crate::signals::tests::TEST_LOCK as SIGNAL_FLAGS;
 
     // Non-blocking: `SignalState::drain` reads the self-pipe until it drains,
     // which never returns on a blocking pipe whose write end is still open.
@@ -551,6 +655,7 @@ mod tests {
         let (sink_r, sink_w) = pipe();
 
         // Arm the term flag and wake the loop through the self-pipe.
+        let _flags = SIGNAL_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
         SIGWINCH_RECEIVED.store(false, Ordering::Release);
         SIGCHLD_RECEIVED.store(false, Ordering::Release);
         SIGTERM_RECEIVED.store(true, Ordering::Release);
@@ -615,6 +720,330 @@ mod tests {
 
         std::mem::forget(signals);
         for fd in [stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    fn test_recorder() -> Recorder {
+        Recorder::new(
+            Metadata {
+                hostname: "test".into(),
+                boot_id: String::new(),
+                audit_session_id: None,
+                recording_id: "t".into(),
+                user: "t".into(),
+                auth: Default::default(),
+            },
+            Chunk {
+                max_bytes: 65536,
+                max_messages: 256,
+                max_seconds: 60.0,
+            },
+        )
+    }
+
+    fn thread_cpu() -> std::time::Duration {
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
+    /// `ssh host cmd </dev/null`: the input is closed from the start, the
+    /// command is not finished. The loop must not spin on the hung-up fd, must
+    /// pass the EOF on to a shell that is reading its input, and must keep
+    /// relaying output until the shell exits.
+    #[test]
+    fn closed_stdin_is_passed_on_as_eof_without_spinning() {
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+
+        // The "shell": read the terminal until EOF, dawdle, say so, exit 7.
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::close(master);
+                libc::alarm(10); // never seeing EOF fails the test instead of hanging it
+                let mut buf = [0u8; 64];
+                while libc::read(slave, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) > 0 {}
+                libc::usleep(300_000);
+                libc::write(slave, b"done\n".as_ptr() as *const libc::c_void, 5);
+                libc::_exit(7);
+            }
+        }
+        unsafe { libc::close(slave) };
+
+        let (stdin_r, stdin_w) = pipe();
+        unsafe { libc::close(stdin_w) }; // the client closed its input
+        let (sig_r, sig_w) = pipe();
+        let (out_r, out_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: out_w,
+            pty_master: master,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(sink_w, 10);
+        let mut extra = std::io::sink();
+
+        let cpu = thread_cpu();
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        let cpu = thread_cpu() - cpu;
+
+        assert_eq!(result.shell_exit_code, 7, "the shell never saw EOF");
+        assert!(!result.terminated_by_signal && !result.recording_failed);
+        let mut seen = [0u8; 64];
+        let n = unsafe { libc::read(out_r, seen.as_mut_ptr() as *mut libc::c_void, seen.len()) };
+        assert!(
+            n > 0 && seen[..n as usize].windows(4).any(|w| w == b"done"),
+            "output after the input closed was not relayed"
+        );
+        // The shell sat idle for 300 ms. Polling the hung-up fd would have
+        // burned all of it.
+        assert!(
+            cpu < std::time::Duration::from_millis(100),
+            "the loop spun: {cpu:?} of CPU while waiting"
+        );
+
+        std::mem::forget(signals);
+        for fd in [stdin_r, master, sig_r, sig_w, out_r, out_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// The client is gone (its end of our stdout is closed) while the shell
+    /// sits idle. The session must end, not wait for output that will never be
+    /// asked for.
+    #[test]
+    fn a_vanished_client_ends_the_session() {
+        let (stdin_r, stdin_w) = pipe(); // input still open
+        let (pty_r, pty_w) = pipe();
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::setpgid(0, 0); // its own group, as the real shell has
+                libc::signal(libc::SIGHUP, libc::SIG_DFL); // not a nohup'ed runner's
+                // Bounded: it holds the last write end of the fake PTY, so if
+                // nobody hangs it up, its exit ends the loop and the test fails.
+                libc::sleep(10);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::setpgid(shell_pid, shell_pid);
+            libc::close(pty_w);
+        }
+
+        let (sig_r, sig_w) = pipe();
+        let (out_r, out_w) = pipe();
+        unsafe { libc::close(out_r) }; // nobody reads our output any more
+        let (sink_r, sink_w) = pipe();
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: out_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(sink_w, 10);
+        let mut extra = std::io::sink();
+
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+
+        assert!(result.terminated_by_signal, "end_reason would say \"eof\"");
+        assert_eq!(
+            result.shell_exit_code,
+            128 + libc::SIGHUP,
+            "the shell was not hung up"
+        );
+        assert_eq!(
+            unsafe { libc::kill(shell_pid, 0) },
+            -1,
+            "shell pid still exists after teardown"
+        );
+
+        std::mem::forget(signals);
+        for fd in [stdin_r, stdin_w, pty_r, sig_r, sig_w, out_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// Output followed by silence: the buffered records must still reach the
+    /// recorder once the flush latency has passed. Nothing else wakes the loop
+    /// while the shell sits idle.
+    #[test]
+    fn buffered_output_is_flushed_while_the_session_is_idle() {
+        let (stdin_r, stdin_w) = pipe();
+        let (pty_r, pty_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let (out_r, out_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+
+        // The "shell" says one thing, idles for 2.5 s, exits. It holds the only
+        // other write end of the fake PTY, so its exit ends the loop.
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::write(pty_w, b"hello".as_ptr() as *const libc::c_void, 5);
+                libc::usleep(2_500_000);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pty_w) };
+
+        // 1.8 s in — past the 1 s latency, well before the shell exits — the
+        // record must already be in the recorder's pipe.
+        let early = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            let mut buf = [0u8; 4096];
+            unsafe { libc::read(sink_r, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+        });
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: out_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(sink_w, 1);
+        let mut extra = std::io::sink();
+
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        assert!(!result.recording_failed);
+        assert!(
+            early.join().unwrap() > 0,
+            "nothing had been flushed 1.8 s after the output, with a 1 s latency"
+        );
+
+        std::mem::forget(signals);
+        for fd in [
+            stdin_r, stdin_w, pty_r, sig_r, sig_w, out_r, out_w, sink_r, sink_w,
+        ] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// The shell's last output and its exit arrive in the same wakeup, and the
+    /// signal is handled first. The output must still be shown and recorded.
+    #[test]
+    fn output_queued_when_the_shell_exits_is_not_dropped() {
+        let (stdin_r, stdin_w) = pipe();
+        let (pty_r, pty_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let (out_r, out_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+
+        // The "shell" has written its last words and is already gone. The fake
+        // PTY stays open on our side, so only the signal can end the loop.
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::write(pty_w, b"last words".as_ptr() as *const libc::c_void, 10);
+                libc::_exit(0);
+            }
+        }
+        // Wait until it has exited, without reaping it: that is the loop's job.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    shell_pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+
+        let _flags = SIGNAL_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        SIGWINCH_RECEIVED.store(false, Ordering::Release);
+        SIGTERM_RECEIVED.store(false, Ordering::Release);
+        SIGCHLD_RECEIVED.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { libc::write(sig_w, b"C".as_ptr() as *const libc::c_void, 1) },
+            1
+        );
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: out_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(sink_w, 10);
+        let mut mirror: Vec<u8> = Vec::new();
+
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut mirror);
+        assert!(!result.recording_failed && !result.terminated_by_signal);
+
+        let mut seen = [0u8; 64];
+        let n = unsafe { libc::read(out_r, seen.as_mut_ptr() as *mut libc::c_void, seen.len()) };
+        assert_eq!(
+            &seen[..n.max(0) as usize],
+            b"last words",
+            "not shown to the user"
+        );
+        let n = unsafe { libc::read(sink_r, seen.as_mut_ptr() as *mut libc::c_void, seen.len()) };
+        assert!(n > 0, "not recorded");
+        assert!(!mirror.is_empty(), "not in the live mirror");
+
+        std::mem::forget(signals);
+        for fd in [
+            stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, out_r, out_w, sink_r, sink_w,
+        ] {
             unsafe { libc::close(fd) };
         }
     }

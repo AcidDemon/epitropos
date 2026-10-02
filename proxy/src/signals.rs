@@ -126,14 +126,16 @@ impl Drop for SignalState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
     // The SIG*_RECEIVED flags are process-global statics; these tests mutate
     // them, so they must not run concurrently. Serialize on a shared lock
     // (ignoring poisoning so one test's panic doesn't cascade into the other).
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// The signal flags are process-wide: every test that sets or drains them,
+    /// here or in the event loop's tests, holds this.
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn drain_returns_false_when_no_signals() {

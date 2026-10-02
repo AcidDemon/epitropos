@@ -41,6 +41,7 @@ fn allowed_syscalls() -> Vec<u32> {
         62,  // kill (teardown SIGKILL of the shell process group)
         72,  // fcntl
         73,  // flock (utmp cleanup)
+        87,  // unlink (the live mirror is removed when the session ends)
         131, // sigaltstack
         186, // gettid
         202, // futex
@@ -96,6 +97,7 @@ fn allowed_syscalls() -> Vec<u32> {
         260, // wait4
         25,  // fcntl
         32,  // flock (utmp cleanup)
+        35,  // unlinkat (the live mirror is removed when the session ends)
         132, // sigaltstack
         178, // gettid
         98,  // futex

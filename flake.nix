@@ -163,6 +163,33 @@
             };
           }
         );
+
+      mkEpitroposSentinel =
+        pkgs:
+        let
+          craneLib = mkCraneLib pkgs;
+          common = workspaceCommonArgs pkgs // {
+            pname = "epitropos-sentinel";
+            version = "0.1.0";
+          };
+          cargoArtifacts = craneLib.buildDepsOnly (
+            common // { doCheck = false; }
+          );
+        in
+        craneLib.buildPackage (
+          common
+          // {
+            inherit cargoArtifacts;
+            doCheck = false;
+            cargoExtraArgs = "-p epitropos-sentinel";
+            meta = {
+              description = "Rule-based scan of collected epitropos recordings";
+              license = pkgs.lib.licenses.mit;
+              platforms = pkgs.lib.platforms.linux;
+              mainProgram = "epitropos-sentinel";
+            };
+          }
+        );
     in
     {
       packages = forAllSystems (system: rec {
@@ -170,6 +197,7 @@
         epitropos-collector = mkEpitroposCollector (pkgsFor system);
         epitropos-live = mkEpitroposLive (pkgsFor system);
         epitropos-audit = mkEpitroposAudit (pkgsFor system);
+        epitropos-sentinel = mkEpitroposSentinel (pkgsFor system);
         default = epitropos;
       });
 
@@ -181,6 +209,7 @@
         epitropos = import ./nixos-module.nix self;
         collector = import ./nixos-module-collector.nix self;
         audit = import ./nixos-module-audit.nix self;
+        sentinel = import ./nixos-module-sentinel.nix self;
         stack = import ./nixos-module-stack.nix { inherit self katagrapho; };
       };
 

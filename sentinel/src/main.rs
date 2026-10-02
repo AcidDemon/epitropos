@@ -52,7 +52,7 @@ fn print_usage() {
          \n\
          Commands:\n\
            serve [--config PATH]\n\
-           keygen [--config PATH] [--force]\n\
+           keygen [--config PATH] [--force] [--signing-only]\n\
            analyze <manifest-path> [--config PATH] [--force]\n\
            list-rules [--config PATH]\n\
            verify <events-sidecar-path> [--config PATH]\n\
@@ -101,6 +101,24 @@ fn load_age_identity(path: &Path) -> Result<String, SentinelError> {
 fn cmd_keygen(args: &[String]) -> Result<(), SentinelError> {
     let cfg = load_config(args)?;
     let force = args.iter().any(|a| a == "--force");
+
+    // The age identity is handed in from outside (a secret store): only the
+    // signing keypair is ours to make, and the identity file must not be touched.
+    if args.iter().any(|a| a == "--signing-only") {
+        if cfg.keys.signing_key.exists() && !force {
+            return Err(SentinelError::Usage(format!(
+                "signing key already at {}; pass --force to regenerate",
+                cfg.keys.signing_key.display()
+            )));
+        }
+        let kp = KeyPair::generate_to(&cfg.keys.signing_key, &cfg.keys.signing_pub)?;
+        eprintln!(
+            "Generated sentinel signing keypair: {}",
+            cfg.keys.signing_key.display()
+        );
+        eprintln!("Signing key_id: {}", kp.key_id_hex());
+        return Ok(());
+    }
 
     if cfg.keys.age_identity.exists() && !force {
         return Err(SentinelError::Usage(format!(

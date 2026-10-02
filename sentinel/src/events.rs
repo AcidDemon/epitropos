@@ -241,4 +241,14 @@ mod tests {
         let loaded = EventsSidecar::load_from(&path).unwrap();
         loaded.verify(&kp.public_bytes()).unwrap();
     }
+
+    /// serde_json parses this timestamp 1 ULP off without `float_roundtrip`, and
+    /// the digest over the re-serialised manifest then no longer matches. It is
+    /// the `ended` of a real recording that was rejected for it.
+    #[test]
+    fn timestamps_survive_a_json_round_trip() {
+        let text = "1790946559.5375361";
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v.to_string(), text);
+    }
 }

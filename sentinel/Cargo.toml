@@ -10,7 +10,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "fs", 
 age = { version = "0.11", default-features = false }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: serde_json's default float parser is not correctly rounded,
+# so a timestamp can come back 1 ULP off and print differently. Manifest and
+# sidecar digests cover those floats; without this a valid recording fails
+# verification (katagrapho sets the same feature on the writing side).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "0.8"
 thiserror = "1"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

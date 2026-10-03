@@ -454,6 +454,8 @@ pub fn spawn_shell(
     shell_env: &[(String, String)],
     command: Option<&str>,
     ns_exec_path: Option<&str>,
+    // passed on to the helper: the shell may not gain privileges (sudo, su)
+    no_new_privs: bool,
 ) -> Result<libc::pid_t, String> {
     let c_shell = CString::new(shell_path.as_bytes()).map_err(|_| "null byte in shell path")?;
 
@@ -553,9 +555,12 @@ pub fn spawn_shell(
             // cannot hide its pids from.
             if let Some(ns_path) = ns_exec_path {
                 if let Ok(c_ns) = CString::new(ns_path) {
-                    // argv: [ns_exec_path, shell_path, argv0, args...]
-                    let mut ns_argv: Vec<*const libc::c_char> =
-                        vec![c_ns.as_ptr(), c_shell.as_ptr()];
+                    // argv: [ns_exec_path, (--no-new-privs,) shell_path, argv0, args...]
+                    let mut ns_argv: Vec<*const libc::c_char> = vec![c_ns.as_ptr()];
+                    if no_new_privs {
+                        ns_argv.push(c"--no-new-privs".as_ptr());
+                    }
+                    ns_argv.push(c_shell.as_ptr());
                     for a in &shell_argv_owned {
                         ns_argv.push(a.as_ptr());
                     }

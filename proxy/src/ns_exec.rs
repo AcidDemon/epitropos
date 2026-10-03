@@ -51,7 +51,12 @@ fn has_cap_sys_admin() -> bool {
     }
 }
 
-fn drop_all_caps() {
+/// Give up the helper's own capabilities. With `no_new_privs` the shell can
+/// never gain any either: the bounding set is emptied and the no-new-privileges
+/// flag set, so sudo, su and every other setuid or file-capability program
+/// stop working in the session. That is a jump-host policy, not a default: the
+/// usual recorded session is privileged work.
+fn drop_all_caps(no_new_privs: bool) {
     #[repr(C)]
     struct CapHeader {
         version: u32,
@@ -79,6 +84,9 @@ fn drop_all_caps() {
         die(&format!("capset: {}", std::io::Error::last_os_error()));
     }
 
+    if !no_new_privs {
+        return;
+    }
     for cap in 0..64u64 {
         unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
     }
@@ -103,8 +111,12 @@ fn main() {
             std::process::exit(0);
         }
     }
+    // The proxy passes the policy on the command line: the helper runs as the
+    // recorded user and cannot read the proxy's configuration.
+    let no_new_privs = args.get(1).is_some_and(|a| a == "--no-new-privs");
+    let args = &args[if no_new_privs { 1 } else { 0 }..];
     if args.len() < 3 {
-        die("usage: epitropos-ns-exec <shell-path> <argv0> [args...]");
+        die("usage: epitropos-ns-exec [--no-new-privs] <shell-path> <argv0> [args...]");
     }
 
     let shell_path = &args[1];
@@ -169,7 +181,7 @@ fn main() {
                 die(&format!("mount /proc: {}", std::io::Error::last_os_error()));
             }
 
-            drop_all_caps();
+            drop_all_caps(no_new_privs);
 
             let c_shell = CString::new(shell_path.as_bytes())
                 .unwrap_or_else(|_| die("null byte in shell path"));
@@ -183,8 +195,9 @@ fn main() {
             die(&format!("execv: {}", std::io::Error::last_os_error()));
         }
         child_pid => {
-            // Parent — wait for child, propagate exit status.
-            drop_all_caps();
+            // Parent — wait for child, propagate exit status. It never execs
+            // anything, so it keeps nothing.
+            drop_all_caps(true);
 
             CHILD_PID.store(child_pid, Ordering::Release);
 

@@ -57,6 +57,19 @@ pkgs.testers.nixosTest {
       settings.PasswordAuthentication = false;
     };
 
+    # A recorded session is where privileged work happens: sudo must work in it.
+    security.sudo.extraRules = [
+      {
+        users = [ "testuser" ];
+        commands = [
+          {
+            command = "ALL";
+            options = [ "NOPASSWD" ];
+          }
+        ];
+      }
+    ];
+
     users.users.testuser = {
       isNormalUser = true;
     };
@@ -218,6 +231,20 @@ pkgs.testers.nixosTest {
         out = server.succeed("timeout 30 ${ssh} 'cat; echo after-eof' </dev/null")
         assert "after-eof" in out, f"output after EOF was lost: {out!r}"
         server.wait_until_fails("pgrep -x epitropos", timeout=30)
+
+    # ------------------------------------------------------------------
+    # Privilege inside the session. The isolation helper used to set the
+    # no-new-privileges flag unconditionally, which made sudo and su fail in
+    # every recorded session; now that is the opt-in noNewPrivileges policy.
+    # ------------------------------------------------------------------
+    with subtest("sudo works in a recorded session unless no-new-privileges is asked for"):
+        assert server.succeed("timeout 30 ${ssh} 'sudo -n id -u'").strip() == "0", \
+            "sudo could not gain privileges inside the recorded session"
+        # the helper itself, both ways (as the group that may run it)
+        helper = "sudo -u session-proxy /run/wrappers/bin/epitropos-ns-exec"
+        flag = "/run/current-system/sw/bin/sh sh -c 'grep NoNewPrivs /proc/self/status'"
+        assert "NoNewPrivs:\t0" in server.succeed(f"{helper} {flag}")
+        assert "NoNewPrivs:\t1" in server.succeed(f"{helper} --no-new-privs {flag}")
 
     # ------------------------------------------------------------------
     # F1: recording failure kills the session (fail-closed), partial

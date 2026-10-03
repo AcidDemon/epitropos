@@ -192,6 +192,12 @@ pub struct General {
     /// provide PID namespaces, accepting that trade-off.
     #[serde(default = "General::default_require_pid_isolation")]
     pub require_pid_isolation: bool,
+    /// Forbid the recorded shell from ever gaining privileges: the ns-exec
+    /// helper sets the no-new-privileges flag, so sudo, su and other setuid
+    /// programs stop working in the session. Off by default — privileged work
+    /// is what the recorder is for. A jump host that must not escalate sets it.
+    #[serde(default)]
+    pub no_new_privileges: bool,
     #[serde(default)]
     pub record_input: bool,
     pub latency: Option<u64>,

@@ -45,6 +45,7 @@ let
       record_input = cfg.recordInput;
       ns_exec_path = "/run/wrappers/bin/epitropos-ns-exec";
       require_pid_isolation = cfg.requirePidIsolation;
+      no_new_privileges = cfg.noNewPrivileges;
     };
     shell = {
       default = cfg.shell.default;
@@ -173,6 +174,19 @@ in
       type = types.bool;
       default = false;
       description = "Whether to record terminal input in addition to output.";
+    };
+
+    noNewPrivileges = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Forbid the recorded shell from gaining privileges. The isolation helper
+        then sets the kernel's no-new-privileges flag on the session, so sudo,
+        su and every other setuid or file-capability program refuse to run in
+        it. Off by default: recording privileged work is the point. Turn it on
+        for a jump host whose users must only hop onward and never escalate.
+        Needs {option}`requirePidIsolation`; an unisolated shell is not covered.
+      '';
     };
 
     requirePidIsolation = mkOption {

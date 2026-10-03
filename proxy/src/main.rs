@@ -403,6 +403,7 @@ fn run() -> Result<i32, EpitroposError> {
         &shell_env,
         command.as_deref(),
         ns_exec,
+        cfg.general.no_new_privileges,
     )?;
 
     unsafe { libc::close(slave_fd) };

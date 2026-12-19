@@ -17,7 +17,6 @@ use epitropos_audit::analyze;
 use epitropos_audit::error::AuditError;
 use epitropos_audit::events::PrivilegeEventsSidecar;
 use epitropos_audit::signing::KeyPair;
-use epitropos_audit::watch::{self, WatchConfig};
 
 const DEFAULT_KEY: &str = "/var/lib/epitropos-audit/signing.key";
 const DEFAULT_PUB: &str = "/var/lib/epitropos-audit/signing.pub";
@@ -100,7 +99,9 @@ fn run() -> Result<(), AuditError> {
             );
             Ok(())
         }
+        #[cfg(target_os = "linux")]
         "serve" => {
+            use epitropos_audit::watch::{self, WatchConfig};
             let key = KeyPair::load(&o.key, &o.pub_)?;
             let cfg = WatchConfig {
                 recordings_dir: o.recordings,
@@ -109,6 +110,10 @@ fn run() -> Result<(), AuditError> {
             };
             watch::serve(&cfg, &key)
         }
+        #[cfg(not(target_os = "linux"))]
+        "serve" => Err(AuditError::Usage(
+            "serve reads Linux kernel audit and is not available on this OS".into(),
+        )),
         "verify" => {
             let path = o
                 .positionals

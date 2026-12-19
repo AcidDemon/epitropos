@@ -23,10 +23,14 @@ impl AuthMeta {
         AuthMeta {
             ssh_client: std::env::var("SSH_CLIENT").ok(),
             ssh_connection: std::env::var("SSH_CONNECTION").ok(),
-            ssh_original_command: std::env::var("SSH_ORIGINAL_COMMAND").ok(),
+            // sshd sets it only under a forced command; otherwise the client's
+            // command is the -c argument, and a pipe session's only record of it.
+            ssh_original_command: std::env::var("SSH_ORIGINAL_COMMAND")
+                .ok()
+                .or_else(crate::detect_command),
             ppid,
-            parent_comm: read_proc_field(ppid, "comm"),
-            parent_cmdline: read_proc_cmdline(ppid),
+            parent_comm: read_comm(ppid),
+            parent_cmdline: read_cmdline(ppid),
             pam_rhost,
             pam_service,
         }
@@ -73,16 +77,79 @@ fn clean_value(v: &str) -> Option<String> {
     }
 }
 
-fn read_proc_field(pid: i32, field: &str) -> Option<String> {
-    let path = format!("/proc/{pid}/{field}");
-    let bytes = fs::read(&path).ok()?;
+#[cfg(target_os = "linux")]
+fn read_comm(pid: i32) -> Option<String> {
+    let bytes = fs::read(format!("/proc/{pid}/comm")).ok()?;
     let s = String::from_utf8_lossy(&bytes).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
 }
 
-fn read_proc_cmdline(pid: i32) -> Option<String> {
-    let path = format!("/proc/{pid}/cmdline");
-    let bytes = fs::read(&path).ok()?;
+#[cfg(target_os = "openbsd")]
+fn read_comm(pid: i32) -> Option<String> {
+    let mut kp: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::kinfo_proc>();
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid,
+        size as libc::c_int,
+        1,
+    ];
+    let mut len = size;
+    let kp_ptr = (&mut kp as *mut libc::kinfo_proc).cast();
+    let rc = unsafe { libc::sysctl(mib.as_ptr(), 6, kp_ptr, &mut len, std::ptr::null_mut(), 0) };
+    if rc != 0 || len != size {
+        return None;
+    }
+    let comm = unsafe { std::ffi::CStr::from_ptr(kp.p_comm.as_ptr()) };
+    let s = comm.to_string_lossy().trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// The parent's argv, NUL-separated as /proc/<pid>/cmdline has it.
+#[cfg(target_os = "linux")]
+fn read_argv(pid: i32) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+/// KERN_PROC_ARGV fills the buffer with an argv pointer array followed by
+/// the strings it points to.
+#[cfg(target_os = "openbsd")]
+fn read_argv(pid: i32) -> Option<Vec<u8>> {
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC_ARGS,
+        pid,
+        libc::KERN_PROC_ARGV,
+    ];
+    let mut buf = vec![0usize; 1024];
+    let mut len = buf.len() * std::mem::size_of::<usize>();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_ptr(),
+            4,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &p in buf.iter().take_while(|&&p| p != 0) {
+        out.extend_from_slice(
+            unsafe { std::ffi::CStr::from_ptr(p as *const libc::c_char) }.to_bytes(),
+        );
+        out.push(0);
+    }
+    Some(out)
+}
+
+fn read_cmdline(pid: i32) -> Option<String> {
+    let bytes = read_argv(pid)?;
     let truncated = &bytes[..bytes.len().min(4096)];
     let parts: Vec<&str> = truncated
         .split(|&b| b == 0)
@@ -147,9 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn read_proc_field_for_self_returns_some() {
+    fn parent_metadata_for_self() {
         let pid = unsafe { libc::getpid() };
-        let comm = read_proc_field(pid, "comm");
-        assert!(comm.is_some());
+        assert!(read_comm(pid).is_some());
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let cmdline = read_cmdline(pid).expect("own cmdline");
+        assert!(cmdline.contains(name), "{cmdline:?} lacks {name}");
     }
 }

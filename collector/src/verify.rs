@@ -41,6 +41,9 @@ pub struct Manifest {
     pub end_reason: String,
     pub exit_code: i32,
     pub prev_manifest_hash: String,
+    /// "pty", "pipe" or "unknown"; absent on manifests from older katagrapho.
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub this_manifest_hash: String,
     #[serde(default)]
@@ -51,7 +54,7 @@ pub struct Manifest {
 
 impl Manifest {
     fn canonical_bytes_for_hashing(&self) -> Result<Vec<u8>, CollectorError> {
-        let json = serde_json::to_string(&serde_json::json!({
+        let mut doc = serde_json::json!({
             "v": self.v,
             "session_id": self.session_id,
             "part": self.part,
@@ -72,8 +75,13 @@ impl Manifest {
             "end_reason": self.end_reason,
             "exit_code": self.exit_code,
             "prev_manifest_hash": self.prev_manifest_hash,
-        }))
-        .map_err(|e| CollectorError::Verify(format!("canonical: {e}")))?;
+        });
+        // Only when present, so manifests signed before it existed hash as before.
+        if let Some(mode) = &self.mode {
+            doc["mode"] = mode.as_str().into();
+        }
+        let json = serde_json::to_string(&doc)
+            .map_err(|e| CollectorError::Verify(format!("canonical: {e}")))?;
         Ok(json.into_bytes())
     }
 
@@ -210,6 +218,7 @@ mod tests {
             end_reason: "eof".into(),
             exit_code: 0,
             prev_manifest_hash: "0".repeat(64),
+            mode: None,
             this_manifest_hash: String::new(),
             key_id: String::new(),
             signature: String::new(),

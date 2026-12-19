@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod enroll;
 pub mod error;
+pub mod sandbox;
 pub mod server;
 pub mod storage;
 pub mod tls;

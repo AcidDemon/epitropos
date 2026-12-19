@@ -6,5 +6,6 @@ pub mod error;
 pub mod events;
 pub mod journal;
 pub mod rules;
+pub mod sandbox;
 pub mod signing;
 pub mod watcher;

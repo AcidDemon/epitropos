@@ -22,6 +22,13 @@ pub fn sanitize_std_fds() {
     }
 }
 
+/// No kernel audit on OpenBSD: every login records, nesting is never detected.
+#[cfg(target_os = "openbsd")]
+pub fn get_audit_session_id() -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 pub fn get_audit_session_id() -> Option<u32> {
     let content = std::fs::read_to_string("/proc/self/sessionid").ok()?;
     let id: u32 = content.trim().parse().ok()?;
@@ -162,6 +169,7 @@ pub fn verify_suid_context() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub fn harden_proxy() -> Result<(), String> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0_u64, 0_u64, 0_u64, 0_u64) } != 0 {
         return Err(format!(
@@ -182,19 +190,141 @@ pub fn harden_proxy() -> Result<(), String> {
 /// Forcibly terminate the recorded shell at teardown. SIGKILL cannot be
 /// trapped or ignored by the recorded user. Sends it to the
 /// process group (to catch session children) and to the pid directly (which
-/// tears down the shell's PID namespace when isolation is active). Errors
-/// (e.g. the target is already gone) are ignored.
+/// tears down the shell's PID namespace when isolation is active; on OpenBSD
+/// the reaper takes the rest at its "end", or without one kill_session does
+/// what it can). Errors (e.g. the target is already gone) are ignored.
 pub fn terminate_shell(shell_pid: libc::pid_t) {
-    unsafe {
-        libc::kill(-shell_pid, libc::SIGKILL);
-        libc::kill(shell_pid, libc::SIGKILL);
+    #[cfg(target_os = "openbsd")]
+    if SWEEP_SESSION.load(std::sync::atomic::Ordering::Relaxed) {
+        kill_session(shell_pid);
     }
+    signal_as_user(-shell_pid, libc::SIGKILL);
+    signal_as_user(shell_pid, libc::SIGKILL);
+}
+
+/// Set when no reaper runs (general.use_reaper = false). kill_session needs
+/// the "ps" promise, which the recorder pledges only then.
+#[cfg(target_os = "openbsd")]
+pub static SWEEP_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// No PID namespace dies with the shell here, so kill its session too: a
+/// job-control shell puts background jobs in process groups of their own.
+/// KERN_PROC_SESSION matches on the session leader's pid, so this only works
+/// while the shell is alive.
+///
+/// ponytail: a few passes. A process that forks faster than that, or has
+/// setsid()ed out, survives; it loses its terminal when the shell dies.
+#[cfg(target_os = "openbsd")]
+fn kill_session(sid: libc::pid_t) {
+    for _ in 0..4 {
+        let mut hit = false;
+        for pid in session_members(sid) {
+            if pid != sid && signal_as_user(pid, libc::SIGKILL) == 0 {
+                hit = true;
+            }
+        }
+        if !hit {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "openbsd")]
+fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    let size = std::mem::size_of::<libc::kinfo_proc>();
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_SESSION,
+        sid,
+        size as libc::c_int,
+        0,
+    ];
+    let mut len: libc::size_t = 0;
+    let null = std::ptr::null_mut();
+    if unsafe { libc::sysctl(mib.as_ptr(), 6, null, &mut len, null, 0) } != 0 {
+        return Vec::new();
+    }
+    // Headroom for what forks between the two calls; ENOMEM still fills it.
+    let mut procs = vec![unsafe { std::mem::zeroed::<libc::kinfo_proc>() }; len / size + 16];
+    mib[5] = procs.len() as libc::c_int;
+    len = procs.len() * size;
+    if unsafe {
+        libc::sysctl(
+            mib.as_ptr(),
+            6,
+            procs.as_mut_ptr().cast(),
+            &mut len,
+            null,
+            0,
+        )
+    } != 0
+        && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM)
+    {
+        return Vec::new();
+    }
+    procs.truncate(len / size);
+    // never 0 or below: kill() would take those as process groups
+    procs.iter().map(|k| k.p_pid).filter(|&p| p > 0).collect()
+}
+
+/// kill(2) for the user's processes. On OpenBSD the recorder has made the
+/// service account its real uid (isolate_recorder), which the user's processes
+/// do not match, so the user's uid comes back as the effective one for just
+/// this call.
+pub fn signal_as_user(pid: libc::pid_t, sig: libc::c_int) -> libc::c_int {
+    #[cfg(target_os = "openbsd")]
+    if let Some(user) = isolated_user() {
+        unsafe {
+            let service = libc::geteuid();
+            if libc::seteuid(user) != 0 {
+                return -1;
+            }
+            let rc = libc::kill(pid, sig);
+            if libc::seteuid(service) != 0 {
+                libc::abort();
+            }
+            return rc;
+        }
+    }
+    unsafe { libc::kill(pid, sig) }
+}
+
+/// The user's uid once isolate_recorder has moved it from real to saved.
+#[cfg(target_os = "openbsd")]
+fn isolated_user() -> Option<libc::uid_t> {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+    (r == e && s != e).then_some(s)
+}
+
+/// OpenBSD stand-in for the PID namespace. The service account becomes the
+/// real uid and the user's the saved one (for signal_as_user and
+/// drop_to_real_user). kern_sig.c cansignal() lets a sender reach a set-id
+/// process only through a matching real uid, so the recorded user cannot stop
+/// or kill the recorder. Runs before the shell is forked, so no code of the
+/// user's ever shares a real uid with the recorder.
+#[cfg(target_os = "openbsd")]
+pub fn isolate_recorder() -> Result<(), String> {
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+    let (service, user) = (e, r);
+    if unsafe { libc::setresuid(service, service, user) } != 0 {
+        return Err(format!("setresuid: {}", std::io::Error::last_os_error()));
+    }
+    unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+    if (r, e, s) != (service, service, user) {
+        return Err(format!("recorder uids are {r}/{e}/{s} after setresuid"));
+    }
+    Ok(())
 }
 
 /// Drop the shell child back to the real user identity.
 /// Uses setresgid+setresuid to irrevocably drop all privilege.
 pub fn drop_to_real_user() -> Result<(), String> {
     let ruid = unsafe { libc::getuid() };
+    #[cfg(target_os = "openbsd")]
+    let ruid = isolated_user().unwrap_or(ruid);
     let rgid = unsafe { libc::getgid() };
 
     // No setgroups/initgroups here: both need CAP_SETGID, which this binary
@@ -430,6 +560,7 @@ pub fn spawn_katagrapho(
 /// How to handle PID-namespace isolation at startup, given whether the
 /// `epitropos-ns-exec` helper is available and whether the operator requires
 /// isolation (`requirePidIsolation`). Pure decision — unit-testable.
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum IsolationDecision {
     /// Helper available → run the shell inside a PID namespace.
@@ -440,6 +571,7 @@ pub enum IsolationDecision {
     Deny,
 }
 
+#[cfg(target_os = "linux")]
 pub fn resolve_isolation(ns_exec_available: bool, require: bool) -> IsolationDecision {
     match (ns_exec_available, require) {
         (true, _) => IsolationDecision::Use,
@@ -448,14 +580,20 @@ pub fn resolve_isolation(ns_exec_available: bool, require: bool) -> IsolationDec
     }
 }
 
+/// `stdio` becomes the shell's fds 0-2: the PTY slave three times, with
+/// `terminal` (made its controlling terminal), or pipe_loop's pipes.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_shell(
-    slave_fd: RawFd,
+    stdio: [RawFd; 3],
+    terminal: bool,
     shell_path: &str,
     shell_env: &[(String, String)],
     command: Option<&str>,
     ns_exec_path: Option<&str>,
     // passed on to the helper: the shell may not gain privileges (sudo, su)
     no_new_privs: bool,
+    // None: general.use_reaper = false
+    #[cfg(target_os = "openbsd")] reaper: Option<&mut crate::reaper::Reaper>,
 ) -> Result<libc::pid_t, String> {
     let c_shell = CString::new(shell_path.as_bytes()).map_err(|_| "null byte in shell path")?;
 
@@ -480,6 +618,14 @@ pub fn spawn_shell(
     // successful execv — setsid/TIOCSCTTY/dup2/drop, or a failed ns_exec — so
     // it can fail closed instead of believing the shell started.
     let (sync_read, sync_write) = exec_sync_pipe()?;
+    // The child waits on this until the reaper follows it: nothing it runs or
+    // forks may come before that. It runs as the service account until then,
+    // out of the user's reach.
+    #[cfg(target_os = "openbsd")]
+    let gate = match reaper {
+        Some(_) => Some(exec_sync_pipe()?),
+        None => None,
+    };
 
     let pid = unsafe { libc::fork() };
     match pid {
@@ -487,10 +633,32 @@ pub fn spawn_shell(
             unsafe {
                 libc::close(sync_read);
                 libc::close(sync_write);
+                #[cfg(target_os = "openbsd")]
+                if let Some((gate_read, gate_write)) = gate {
+                    libc::close(gate_read);
+                    libc::close(gate_write);
+                }
             }
             Err(format!("fork failed: {}", std::io::Error::last_os_error()))
         }
         0 => unsafe {
+            #[cfg(target_os = "openbsd")]
+            if let Some((gate_read, gate_write)) = gate {
+                libc::close(gate_write);
+                let mut go = 0u8;
+                let n = loop {
+                    let n = libc::read(gate_read, (&raw mut go).cast(), 1);
+                    if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break n;
+                    }
+                };
+                if n != 1 {
+                    exec_sync_report_failure(sync_write, "the reaper did not take the session");
+                    libc::_exit(1);
+                }
+                libc::close(gate_read);
+            }
             if libc::setsid() < 0 {
                 exec_sync_report_failure(
                     sync_write,
@@ -498,28 +666,25 @@ pub fn spawn_shell(
                 );
                 libc::_exit(1);
             }
-            if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+            if terminal && libc::ioctl(stdio[0], libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 exec_sync_report_failure(
                     sync_write,
                     &format!("TIOCSCTTY: {}", std::io::Error::last_os_error()),
                 );
                 libc::_exit(1);
             }
-            if libc::dup2(slave_fd, 0) < 0
-                || libc::dup2(slave_fd, 1) < 0
-                || libc::dup2(slave_fd, 2) < 0
+            if libc::dup2(stdio[0], 0) < 0
+                || libc::dup2(stdio[1], 1) < 0
+                || libc::dup2(stdio[2], 2) < 0
             {
                 exec_sync_report_failure(
                     sync_write,
-                    &format!("dup2 slave->stdio: {}", std::io::Error::last_os_error()),
+                    &format!("dup2 stdio: {}", std::io::Error::last_os_error()),
                 );
                 libc::_exit(1);
             }
-            if slave_fd > 2 {
-                libc::close(slave_fd);
-            }
-            // Keep the exec-sync write end across the fd sweep (auto-closes on
-            // a successful execv via O_CLOEXEC).
+            // The originals (all above 2) go here too. Keep the exec-sync write
+            // end across the sweep (auto-closes on a successful execv).
             if let Err(e) = crate::pty::close_fds_above(3, Some(sync_write)) {
                 exec_sync_report_failure(sync_write, &e);
                 libc::_exit(1);
@@ -541,6 +706,9 @@ pub fn spawn_shell(
             for (k, v) in shell_env {
                 std::env::set_var(k, v);
             }
+
+            // Ignored here, and an ignored signal outlives exec.
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
 
             // Build shell argv
             let mut shell_argv_owned: Vec<CString> = vec![argv0];
@@ -594,6 +762,24 @@ pub fn spawn_shell(
         },
         child_pid => {
             unsafe { libc::close(sync_write) };
+            #[cfg(target_os = "openbsd")]
+            if let (Some((gate_read, gate_write)), Some(reaper)) = (gate, reaper) {
+                unsafe {
+                    libc::close(gate_read);
+                    // Closing the gate unopened makes the child exit.
+                    let tracked = reaper.track(child_pid);
+                    if tracked.is_ok() {
+                        libc::write(gate_write, b"g".as_ptr().cast(), 1);
+                    }
+                    libc::close(gate_write);
+                    if let Err(e) = tracked {
+                        libc::close(sync_read);
+                        let mut status: libc::c_int = 0;
+                        libc::waitpid(child_pid, &mut status, 0);
+                        return Err(e);
+                    }
+                }
+            }
             match exec_sync_wait(sync_read) {
                 Ok(()) => {
                     unsafe { libc::close(sync_read) };
@@ -616,23 +802,56 @@ pub fn spawn_shell(
 mod exec_sync_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolation_uses_helper_when_available() {
         assert_eq!(resolve_isolation(true, true), IsolationDecision::Use);
         assert_eq!(resolve_isolation(true, false), IsolationDecision::Use);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolation_denies_when_required_but_unavailable() {
         assert_eq!(resolve_isolation(false, true), IsolationDecision::Deny);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolation_proceeds_without_when_not_required() {
         assert_eq!(
             resolve_isolation(false, false),
             IsolationDecision::ProceedWithout
         );
+    }
+
+    /// The proxy ignores SIGPIPE and an ignored signal survives exec: the
+    /// shell must get it back, or `yes | head -n1` never ends in it (sshd
+    /// resets it the same way).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shell_starts_with_sigpipe_at_its_default() {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let mut p = crate::pipe_loop::Pipes::open().unwrap();
+        let env = [("PATH".to_string(), std::env::var("PATH").unwrap())];
+        let pid = spawn_shell(
+            p.child,
+            false,
+            "/bin/sh",
+            &env,
+            Some("grep SigIgn /proc/self/status"),
+            None,
+            false,
+        )
+        .unwrap();
+        p.close_child_ends();
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        let mut out = vec![0u8; 256];
+        let n = unsafe { libc::read(p.stdout, out.as_mut_ptr().cast(), out.len()) };
+        let line = String::from_utf8_lossy(&out[..n.max(0) as usize]).into_owned();
+        let mask = u64::from_str_radix(line.trim().trim_start_matches("SigIgn:").trim(), 16)
+            .unwrap_or_else(|_| panic!("{line:?}"));
+        assert_eq!(mask & (1 << (libc::SIGPIPE - 1)), 0, "{line:?}");
     }
 
     #[test]
@@ -677,5 +896,58 @@ mod exec_sync_tests {
             result.is_err(),
             "expected Err for a missing katagrapho binary, got Ok (fail-open)"
         );
+    }
+
+    /// Without a reaper the teardown sweeps the shell's session, a job in a
+    /// process group of its own included, under the recorder's pledge: its
+    /// sysctl needs "ps", and a missing promise is SIGABRT. Runs in a copy of
+    /// the test binary, as pledge cannot be undone.
+    #[cfg(target_os = "openbsd")]
+    #[test]
+    fn without_a_reaper_the_teardown_sweeps_the_session_under_the_pledge() {
+        const VAR: &str = "EPITROPOS_TEST_SWEEP_UNDER_PLEDGE";
+        if std::env::var_os(VAR).is_some() {
+            let (r, w) = exec_sync_pipe().unwrap();
+            let shell = unsafe { libc::fork() };
+            if shell == 0 {
+                unsafe {
+                    libc::setsid();
+                    if libc::fork() == 0 {
+                        libc::setpgid(0, 0);
+                        let job = libc::getpid();
+                        libc::write(w, (&raw const job).cast(), 4);
+                    }
+                    libc::alarm(30);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let mut job: libc::pid_t = 0;
+            assert_eq!(unsafe { libc::read(r, (&raw mut job).cast(), 4) }, 4);
+            crate::sandbox::pledge(&format!("{} ps", crate::SETUP_PROMISES)).unwrap();
+            crate::sandbox::pledge(&crate::recorder_promises(false, false, true)).unwrap();
+            SWEEP_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+            terminate_shell(shell);
+            let mut st = 0;
+            unsafe { libc::waitpid(shell, &mut st, 0) };
+            // Its parent is gone too, so init reaps it.
+            for _ in 0..100 {
+                if unsafe { libc::kill(job, 0) } != 0 {
+                    unsafe { libc::_exit(0) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe { libc::_exit(1) };
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::exec_sync_tests::without_a_reaper_the_teardown_sweeps_the_session_under_the_pledge",
+            ])
+            .env(VAR, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
     }
 }

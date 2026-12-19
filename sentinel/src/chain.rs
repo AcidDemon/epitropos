@@ -51,12 +51,14 @@ pub fn walk_chain(head: &str, links: &HashMap<String, String>) -> Result<ChainWa
 pub struct ChainPaths {
     pub head: PathBuf,
     pub lock: PathBuf,
+    pub tmp: PathBuf,
 }
 
 impl ChainPaths {
     pub fn new(head: PathBuf) -> Self {
         let lock = head.with_extension("lock");
-        Self { head, lock }
+        let tmp = head.with_extension("tmp");
+        Self { head, lock, tmp }
     }
 }
 
@@ -66,7 +68,11 @@ pub struct ChainLock {
 
 impl ChainLock {
     pub fn acquire(paths: &ChainPaths) -> Result<Self, SentinelError> {
-        if let Some(parent) = paths.lock.parent() {
+        // is_dir first: under unveil the directory may be readable but not
+        // creatable, and mkdir then fails with EACCES rather than EEXIST.
+        if let Some(parent) = paths.lock.parent()
+            && !parent.is_dir()
+        {
             fs::create_dir_all(parent).map_err(|e| SentinelError::Chain(format!("mkdir: {e}")))?;
         }
         let file = OpenOptions::new()
@@ -111,20 +117,20 @@ pub fn write_head(paths: &ChainPaths, hex: &str) -> Result<(), SentinelError> {
     if hex.len() != 64 {
         return Err(SentinelError::Chain("hash not 64 hex".into()));
     }
-    let tmp = paths.head.with_extension("tmp");
+    let tmp = &paths.tmp;
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
-        .open(&tmp)
+        .open(tmp)
         .map_err(|e| SentinelError::Chain(format!("open tmp: {e}")))?;
     f.write_all(hex.as_bytes())
         .map_err(|e| SentinelError::Chain(format!("write: {e}")))?;
     f.sync_all()
         .map_err(|e| SentinelError::Chain(format!("fsync: {e}")))?;
     drop(f);
-    fs::rename(&tmp, &paths.head).map_err(|e| SentinelError::Chain(format!("rename: {e}")))?;
+    fs::rename(tmp, &paths.head).map_err(|e| SentinelError::Chain(format!("rename: {e}")))?;
     Ok(())
 }
 

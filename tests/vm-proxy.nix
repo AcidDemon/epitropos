@@ -2,7 +2,10 @@
 # Run with: nix build .#checks.x86_64-linux.vm-test
 { pkgs, katagraphoFlake, epitroposFlake }:
 let
-  ssh = "ssh -i /tmp/test-key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null testuser@localhost";
+  sshOpts = "-i /tmp/test-key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null";
+  ssh = "ssh ${sshOpts} testuser@localhost";
+  # sshd allocates a terminal: the PTY session, not the pipe one.
+  sshTty = "ssh -tt ${sshOpts} testuser@localhost";
   # Fixed throwaway keypair, generated for this test only. The public half is
   # baked into the store so the test covers the module's store-path
   # recipientFile plumbing (install to /etc/epitropos); a runtime-generated
@@ -79,6 +82,7 @@ pkgs.testers.nixosTest {
     # does not put it on PATH, so the test has to install it explicitly.
     environment.systemPackages = [
       pkgs.age
+      pkgs.jq
       katagraphoFlake.packages.${pkgs.stdenv.hostPlatform.system}.default
     ];
   };
@@ -216,21 +220,95 @@ pkgs.testers.nixosTest {
         status, _ = server.execute("${ssh} 'exit 7'")
         assert status == 7, f"exit status was {status}, not the shell's 7"
 
-        # An open session has a mirror ...
-        server.succeed("nohup ${ssh} 'exec sleep 600' >/dev/null 2>&1 &")
+        # An open terminal session has a mirror ...
+        server.succeed("nohup ${sshTty} 'exec sleep 600' >/dev/null 2>&1 &")
         server.wait_until_succeeds("ls /run/epitropos/live/*.age", timeout=30)
         # ... and when the client goes away, the session ends instead of the
         # proxy waiting on a shell nobody is attached to.
-        server.succeed("pkill -f 'ssh -i /tmp/test-key'")
+        server.succeed("pkill -f 'ssh -tt -i /tmp/test-key'")
         server.wait_until_fails("pgrep -x epitropos", timeout=30)
         server.wait_until_fails("pgrep -u testuser -x sleep", timeout=30)
         server.succeed('test -z "$(ls /run/epitropos/live)"')
+
+        # A session without a terminal has no mirror, and ends with its client too.
+        server.succeed("nohup ${ssh} 'exec sleep 600' >/dev/null 2>&1 &")
+        server.wait_until_succeeds("pgrep -u testuser -x sleep", timeout=30)
+        server.succeed('test -z "$(ls /run/epitropos/live)"')
+        server.succeed("pkill -f 'ssh -i /tmp/test-key'")
+        server.wait_until_fails("pgrep -x epitropos", timeout=30)
+        server.wait_until_fails("pgrep -u testuser -x sleep", timeout=30)
 
         # Input closed from the start: a command that reads it sees EOF, the
         # rest still runs, and its output arrives.
         out = server.succeed("timeout 30 ${ssh} 'cat; echo after-eof' </dev/null")
         assert "after-eof" in out, f"output after EOF was lost: {out!r}"
         server.wait_until_fails("pgrep -x epitropos", timeout=30)
+
+    # ------------------------------------------------------------------
+    # No terminal (ssh host cmd, scp, sftp): the command gets pipes, and the
+    # recording holds exactly the bytes that passed, stderr apart.
+    # ------------------------------------------------------------------
+    with subtest("sessions without a terminal are recorded byte for byte"):
+        def latest():
+            return server.succeed(
+                "ls -t /var/log/ssh-sessions/testuser/*.cast.age | head -n1"
+            ).strip()
+
+        def payload(rec, kind, out):
+            server.succeed(
+                f"age -d -i /etc/age/key.txt {rec} "
+                f"| jq -r 'select(.kind == \"{kind}\") | .b' "
+                f"| while read -r b; do printf '%s' \"$b\" | base64 -d; done > {out}"
+            )
+
+        # Every byte value both ways; cat ends only if the client's EOF arrives.
+        server.succeed("head -c 3000000 /dev/urandom > /tmp/blob")
+        server.succeed("timeout 60 ${ssh} cat </tmp/blob >/tmp/blob.back")
+        server.succeed("cmp /tmp/blob /tmp/blob.back")
+        rec = latest()
+        server.succeed(
+            f"age -d -i /etc/age/key.txt {rec} "
+            "| jq -s -e '.[0] | .mode == \"pipe\" and .cols == 0 and .rows == 0"
+            " and .ssh_original_command == \"cat\"'"
+        )
+        # katagrapho signs the header's mode into the manifest.
+        server.succeed(f"jq -e '.mode == \"pipe\"' {rec}.manifest.json")
+        payload(rec, "in", "/tmp/in.bin")
+        payload(rec, "out", "/tmp/out.bin")
+        server.succeed("cmp /tmp/blob /tmp/in.bin && cmp /tmp/blob /tmp/out.bin")
+
+        # stderr stays apart, and the exit status comes through.
+        status, _ = server.execute(
+            "timeout 30 ${ssh} 'echo to-out; echo to-err >&2; exit 3' >/tmp/o 2>/tmp/e"
+        )
+        assert status == 3, f"exit status was {status}, not 3"
+        server.succeed('[ "$(cat /tmp/o)" = to-out ] && grep -qx to-err /tmp/e')
+        payload(latest(), "err", "/tmp/err.bin")
+        server.succeed('[ "$(cat /tmp/err.bin)" = to-err ]')
+
+        # SIGPIPE ends a pipeline's writer, as under sshd: no "Broken pipe".
+        server.succeed(
+            "[ \"$(timeout 30 ${ssh} '{ yes | head -n1; } 2>&1' 2>/dev/null)\" = y ]"
+        )
+
+        # scp (sftp protocol and the old one) and sftp.
+        server.succeed("timeout 60 scp ${sshOpts} /tmp/blob testuser@localhost:blob.scp")
+        server.succeed("timeout 60 scp -O ${sshOpts} /tmp/blob testuser@localhost:blob.rcp")
+        server.succeed(
+            "echo 'get blob.scp /tmp/blob.sftp' "
+            "| timeout 60 sftp -b - ${sshOpts} testuser@localhost"
+        )
+        server.succeed(
+            "cmp /tmp/blob /home/testuser/blob.scp && cmp /tmp/blob /home/testuser/blob.rcp "
+            "&& cmp /tmp/blob /tmp/blob.sftp"
+        )
+
+        # A terminal sshd allocated is still a PTY session.
+        server.succeed("timeout 30 ${sshTty} 'echo on-a-tty' </dev/null")
+        server.succeed(
+            f"age -d -i /etc/age/key.txt {latest()} | jq -s -e '.[0].mode == \"pty\"'"
+        )
+        server.succeed(f"jq -e '.mode == \"pty\"' {latest()}.manifest.json")
 
     # ------------------------------------------------------------------
     # Privilege inside the session. The isolation helper used to set the

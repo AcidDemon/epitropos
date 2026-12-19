@@ -5,9 +5,10 @@
 //!
 //! API surface (preserved from the v2 era):
 //! - `Recorder::new(meta)` — construct with session metadata
-//! - `write_header(w, cols, rows, shell, term)` — write header to `w`,
+//! - `write_header(w, cols, rows, shell, term, mode)` — write header to `w`,
 //!   update the internal ChunkTracker, return the bytes for mirroring
 //! - `write_output(w, data)` / `write_input(w, data)` — PTY event records
+//! - `write_data(w, kind, data)` — any out/in/err record (pipe sessions)
 //! - `write_resize(w, cols, rows)` — resize event
 //! - `elapsed_secs()` — seconds since the recorder was created
 //! - `write_raw(w, bytes)` — mirror already-serialized bytes to another
@@ -73,6 +74,7 @@ impl Recorder {
         rows: u16,
         shell: &str,
         _term: &str,
+        mode: &str,
     ) -> Result<Vec<u8>, String> {
         let h = kgv1::HeaderFields {
             session_id: &self.meta.recording_id,
@@ -84,6 +86,7 @@ impl Recorder {
             started_unix: self.started_unix,
             cols,
             rows,
+            mode,
             shell,
             epitropos_version: env!("CARGO_PKG_VERSION"),
             epitropos_commit: env!("EPITROPOS_GIT_COMMIT"),
@@ -110,19 +113,26 @@ impl Recorder {
     /// the caller can mirror them to side-channel writers via `write_raw`.
     /// The ChunkTracker is updated exactly once.
     pub fn write_output(&self, w: &mut dyn Write, data: &[u8]) -> Result<Vec<u8>, String> {
-        let t = self.elapsed_secs();
-        let mut bytes = Vec::with_capacity(data.len() + 64);
-        kgv1::write_out(&mut bytes, t, data).map_err(|e| format!("serialize out: {e}"))?;
-        w.write_all(&bytes).map_err(|e| format!("write out: {e}"))?;
-        self.chunks.borrow_mut().record(&bytes);
-        Ok(bytes)
+        self.write_data(w, "out", data)
     }
 
     pub fn write_input(&self, w: &mut dyn Write, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.write_data(w, "in", data)
+    }
+
+    /// An "out", "in" or "err" record.
+    pub fn write_data(
+        &self,
+        w: &mut dyn Write,
+        kind: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let t = self.elapsed_secs();
-        let mut bytes = Vec::with_capacity(data.len() + 64);
-        kgv1::write_in(&mut bytes, t, data).map_err(|e| format!("serialize in: {e}"))?;
-        w.write_all(&bytes).map_err(|e| format!("write in: {e}"))?;
+        let mut bytes = Vec::with_capacity(data.len() / 3 * 4 + 64);
+        kgv1::write_data(&mut bytes, kind, t, data)
+            .map_err(|e| format!("serialize {kind}: {e}"))?;
+        w.write_all(&bytes)
+            .map_err(|e| format!("write {kind}: {e}"))?;
         self.chunks.borrow_mut().record(&bytes);
         Ok(bytes)
     }
@@ -190,20 +200,35 @@ impl Recorder {
     }
 }
 
-/// Read hostname from /proc/sys/kernel/hostname.
 pub fn get_hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap_or_else(|_| "unknown".to_string())
-        .trim()
-        .to_string()
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return "unknown".to_string();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).trim().to_string()
 }
 
 /// Read boot_id from /proc/sys/kernel/random/boot_id.
+#[cfg(target_os = "linux")]
 pub fn get_boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_else(|_| "unknown".to_string())
         .trim()
         .to_string()
+}
+
+/// No boot id on OpenBSD: the boot time's seconds stand in for it.
+#[cfg(target_os = "openbsd")]
+pub fn get_boot_id() -> String {
+    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    let mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let tv_ptr = (&mut tv as *mut libc::timeval).cast();
+    if unsafe { libc::sysctl(mib.as_ptr(), 2, tv_ptr, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return "unknown".to_string();
+    }
+    tv.tv_sec.to_string()
 }
 
 #[cfg(test)]
@@ -220,6 +245,15 @@ mod tests {
             user: "alice".to_string(),
             auth: AuthMeta::default(),
         }
+    }
+
+    #[test]
+    fn host_and_boot_id_are_known() {
+        assert_ne!(get_hostname(), "unknown");
+        let boot_id = get_boot_id();
+        assert_ne!(boot_id, "unknown");
+        #[cfg(target_os = "openbsd")]
+        assert!(boot_id.parse::<u64>().is_ok(), "{boot_id}");
     }
 
     fn test_cfg() -> ChunkCfg {
@@ -243,7 +277,7 @@ mod tests {
         let recorder = Recorder::new(test_meta(), test_cfg());
         let mut buf = FlushBuffer::new(fds[1], 60);
         recorder
-            .write_header(&mut buf, 80, 24, "/bin/sh", "xterm")
+            .write_header(&mut buf, 80, 24, "/bin/sh", "xterm", "pty")
             .unwrap();
         recorder.write_output(&mut buf, b"hello world").unwrap();
 
@@ -278,7 +312,7 @@ mod tests {
     fn header_is_kgv1_format() {
         let r = Recorder::new(test_meta(), test_cfg());
         let mut buf = Vec::new();
-        r.write_header(&mut buf, 80, 24, "/bin/bash", "xterm")
+        r.write_header(&mut buf, 80, 24, "/bin/bash", "xterm", "pty")
             .unwrap();
         let s = String::from_utf8(buf).unwrap();
         let v: Value = serde_json::from_str(s.trim()).unwrap();
@@ -286,6 +320,7 @@ mod tests {
         assert_eq!(v["v"], "katagrapho-v1");
         assert_eq!(v["cols"], 80);
         assert_eq!(v["rows"], 24);
+        assert_eq!(v["mode"], "pty");
         assert_eq!(v["session_id"], "rec-001");
         assert_eq!(v["user"], "alice");
         // The header must not assert a katagrapho version epitropos cannot
@@ -320,7 +355,7 @@ mod tests {
     fn force_flush_emits_trailing_chunk() {
         let r = Recorder::new(test_meta(), test_cfg());
         let mut buf = Vec::new();
-        r.write_header(&mut buf, 80, 24, "/bin/sh", "xterm")
+        r.write_header(&mut buf, 80, 24, "/bin/sh", "xterm", "pty")
             .unwrap();
         r.write_output(&mut buf, b"hi").unwrap();
         r.force_flush_chunk(&mut buf).unwrap();
@@ -337,7 +372,7 @@ mod tests {
         cfg.max_messages = 2;
         let r = Recorder::new(test_meta(), cfg);
         let mut buf = Vec::new();
-        r.write_header(&mut buf, 80, 24, "/bin/sh", "xterm")
+        r.write_header(&mut buf, 80, 24, "/bin/sh", "xterm", "pty")
             .unwrap();
         r.maybe_flush_chunk(&mut buf).unwrap();
         // Only 1 record so far → no chunk.

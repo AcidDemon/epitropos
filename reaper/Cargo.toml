@@ -1,0 +1,13 @@
+[package]
+name = "epitropos-reaper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Root daemon that kills what is left of a recorded session on OpenBSD"
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "epitropos-reaper"
+path = "src/main.rs"

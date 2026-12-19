@@ -176,6 +176,13 @@ fn validate_shell_path(field: &str, path: &str) -> Result<(), String> {
     if path.contains("..") {
         return Err(format!("{field}: shell path must not contain '..': {path}"));
     }
+    // A set-id "shell" is epitropos itself (or a link to it): exec'ing it as
+    // the real shell would recurse forever.
+    if let Ok(m) = std::fs::metadata(path)
+        && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o6000 != 0
+    {
+        return Err(format!("{field}: shell must not be set-id: {path}"));
+    }
     Ok(())
 }
 
@@ -183,7 +190,10 @@ fn validate_shell_path(field: &str, path: &str) -> Result<(), String> {
 #[serde(deny_unknown_fields)]
 pub struct General {
     pub katagrapho_path: String,
+    /// Ignored on OpenBSD, as is require_pid_isolation: there the recorder
+    /// always isolates itself and denies the session if it cannot.
     #[serde(default = "General::default_ns_exec_path")]
+    #[cfg_attr(target_os = "openbsd", allow(dead_code))]
     pub ns_exec_path: String,
     /// Require PID-namespace isolation of the recorded shell. When true
     /// (default) and the ns-exec helper is unavailable, the session is denied
@@ -191,6 +201,7 @@ pub struct General {
     /// user see and signal the recorder. Set false only on hosts that cannot
     /// provide PID namespaces, accepting that trade-off.
     #[serde(default = "General::default_require_pid_isolation")]
+    #[cfg_attr(target_os = "openbsd", allow(dead_code))]
     pub require_pid_isolation: bool,
     /// Forbid the recorded shell from ever gaining privileges: the ns-exec
     /// helper sets the no-new-privileges flag, so sudo, su and other setuid
@@ -198,6 +209,17 @@ pub struct General {
     /// is what the recorder is for. A jump host that must not escalate sets it.
     #[serde(default)]
     pub no_new_privileges: bool,
+    /// OpenBSD only. true (default): every session is handed to
+    /// epitropos-reaper, which kills what is left of it at logout; no reaper,
+    /// no login, and losing it mid-session ends the session. false: the reaper
+    /// is never contacted, and processes left at logout are not killed (a
+    /// forced teardown of a shell still running kills what the recorder can
+    /// signal in its session). Ignored on Linux, where the PID namespace of
+    /// epitropos-ns-exec does this job.
+    #[serde(default = "General::default_use_reaper")]
+    pub use_reaper: bool,
+    /// PTY sessions only: a session without a terminal (scp, sftp, ssh host
+    /// cmd) always records its input.
     #[serde(default)]
     pub record_input: bool,
     pub latency: Option<u64>,
@@ -214,6 +236,10 @@ impl General {
     }
 
     fn default_require_pid_isolation() -> bool {
+        true
+    }
+
+    fn default_use_reaper() -> bool {
         true
     }
 }
@@ -271,7 +297,10 @@ pub struct Live {
 
 impl Live {
     fn default_directory() -> String {
-        "/run/epitropos/live".to_string()
+        #[cfg(target_os = "linux")]
+        return "/run/epitropos/live".to_string();
+        #[cfg(target_os = "openbsd")]
+        return "/var/run/epitropos/live".to_string();
     }
 }
 
@@ -300,6 +329,25 @@ impl Config {
         // config error to point at.
         if self.encryption.enabled && self.encryption.recipient_file.trim().is_empty() {
             return Err("encryption.enabled = true requires encryption.recipient_file".to_string());
+        }
+        #[cfg(target_os = "openbsd")]
+        {
+            if self.general.no_new_privileges {
+                return Err(
+                    "general.no_new_privileges = true is not supported on OpenBSD, \
+                            which has no no-new-privileges flag; set it to false"
+                        .to_string(),
+                );
+            }
+            if self
+                .writers
+                .iter()
+                .any(|w| matches!(w, WriterConfig::Journal { .. }))
+            {
+                return Err(
+                    "writers: type = \"journal\" is Linux-only; use type = \"syslog\"".to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -403,6 +451,8 @@ default = "open"
         // Security-critical default: PID isolation is required unless the
         // operator explicitly opts out. Must not silently regress to false.
         assert!(cfg.general.require_pid_isolation);
+        // Same for the reaper: required unless switched off explicitly.
+        assert!(cfg.general.use_reaper);
         assert!(!cfg.general.record_input);
 
         assert_eq!(cfg.shell.default, "/bin/sh");
@@ -459,6 +509,57 @@ default = "closed"
         // Disabled needs no recipient; enabled with one is fine.
         assert!(with("[encryption]\n").is_ok());
         assert!(with("[encryption]\nenabled = true\nrecipient_file = \"/etc/r.txt\"\n").is_ok());
+    }
+
+    /// epitropos itself as the real shell would exec itself forever.
+    #[test]
+    fn set_id_shell_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sh = dir.path().join("sh");
+        std::fs::write(&sh, b"").unwrap();
+        let path = sh.to_str().unwrap();
+        assert!(validate_shell_path("shell.default", path).is_ok());
+        // Nix's build sandbox refuses set-id modes outright.
+        if std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o4755)).is_err() {
+            return;
+        }
+        assert!(validate_shell_path("shell.default", path).is_err());
+    }
+
+    #[cfg(target_os = "openbsd")]
+    #[test]
+    fn linux_only_settings_are_rejected() {
+        let with = |general: &str, rest: &str| {
+            toml::from_str::<Config>(&format!(
+                "[general]\nkatagrapho_path = \"/k\"\n{general}\n[shell]\ndefault = \"/bin/sh\"\n\
+                 [encryption]\n[fail_policy]\ndefault = \"closed\"\n{rest}"
+            ))
+            .expect("should parse")
+            .validate()
+        };
+        assert!(with("", "").is_ok());
+        assert!(with("no_new_privileges = true", "").is_err());
+        assert!(with("", "[[writers]]\ntype = \"journal\"\n").is_err());
+        assert!(with("", "[[writers]]\ntype = \"syslog\"\n").is_ok());
+    }
+
+    #[test]
+    fn use_reaper_is_a_bool_in_general() {
+        let with = |general: &str| {
+            toml::from_str::<Config>(&format!(
+                "[general]\nkatagrapho_path = \"/k\"\n{general}\n[shell]\ndefault = \"/bin/sh\"\n\
+                 [encryption]\n[fail_policy]\ndefault = \"closed\"\n"
+            ))
+            .map(|c| c.general.use_reaper)
+        };
+        assert!(with("").unwrap());
+        assert!(with("use_reaper = true").unwrap());
+        assert!(!with("use_reaper = false").unwrap());
+        // Only a TOML bool, and no near-miss key is taken for it.
+        assert!(with("use_reaper = \"false\"").is_err());
+        assert!(with("use_reaper = 0").is_err());
+        assert!(with("usereaper = false").is_err());
     }
 
     #[test]

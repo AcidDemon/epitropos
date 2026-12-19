@@ -173,7 +173,7 @@ in
     recordInput = mkOption {
       type = types.bool;
       default = false;
-      description = "Whether to record terminal input in addition to output.";
+      description = "Whether to record terminal input in addition to output. Sessions without a terminal (scp, sftp, ssh host cmd) always record their input.";
     };
 
     noNewPrivileges = mkOption {

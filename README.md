@@ -6,7 +6,7 @@ Named after the Greek *epitropos* (guardian/overseer) — the process that watch
 
 ## How it works
 
-When a recorded user logs in (SSH, console, `su`, etc.), their login shell **is** `epitropos` — installed setuid to a dedicated, unprivileged `session-proxy` user. It allocates a new PTY, spawns the user's real shell on the slave side, and bridges all I/O while generating an [asciicinema v2](https://docs.asciinema.org/manual/asciicast/v2/) stream. This stream is piped to [katagrapho](https://github.com/AcidDemon/katagrapho) for age encryption and tamper-proof storage.
+When a recorded user logs in (SSH, console, `su`, etc.), their login shell **is** `epitropos` — installed setuid to a dedicated, unprivileged `session-proxy` user. It allocates a new PTY, spawns the user's real shell on the slave side, and bridges all I/O while generating an [asciicinema v2](https://docs.asciinema.org/manual/asciicast/v2/) stream. This stream is piped to [katagrapho](https://github.com/AcidDemon/katagrapho) for age encryption and tamper-proof storage. A session that sshd gives no terminal (`ssh host cmd`, scp, sftp, rsync, Ansible) gets pipes instead of a PTY: its stdin, stdout and stderr are recorded byte for byte as `in`, `out` and `err`, and the header says `"mode": "pipe"`.
 
 ```
 login ─► epitropos (setuid session-proxy, never root)
@@ -26,7 +26,7 @@ login ─► epitropos (setuid session-proxy, never root)
 
 - **Unkillable proxy** — runs as `session-proxy` UID, not the user's UID
 - **No ptrace** — `PR_SET_DUMPABLE(0)` and `PR_SET_PTRACER(none)`
-- **Fd isolation** — shell only has fds 0/1/2 (PTY slave), no access to pipe or PTY master
+- **Fd isolation** — shell only has fds 0/1/2 (PTY slave, or its own pipes), no access to the recording pipe or PTY master
 - **Login-shell enforcement** — the proxy *is* the user's login shell; no shell without recording
 - **Environment sanitized** — `LD_PRELOAD`, `LD_LIBRARY_PATH`, etc. stripped
 - **Recording failure kills session** — no unrecorded activity allowed
@@ -102,6 +102,8 @@ services.epitropos.recordInput = false;           # record keyboard input (ascii
 services.epitropos.onRecordingFailure = null;     # optional hook script on failure
 services.epitropos.requirePidIsolation = true;    # deny the session if PID-namespace isolation is unavailable
 ```
+
+On OpenBSD, which has no PID namespaces, the root daemon `epitropos-reaper` follows the session's processes and kills what is left of them at logout. `use_reaper` in `[general]` of `/etc/epitropos/config.toml` (default `true`) makes it required: no reaper, no login, and losing it mid-session ends the session (shell and its process group killed, other jobs left running). With `use_reaper = false` the reaper is never contacted, processes left at logout keep running, and every session logs a warning saying so. The rest of the shell's session is killed only if the shell is still running when the session is forced to end: on a recording failure, or when the shell ignores SIGTERM or a vanished client's hangup for its grace period. Even then setsid'd and doas'd processes survive. A shell that exits on the SIGTERM or hangup leaves everything outside its process group running. The setting has no effect on Linux, where the PID namespace from `epitropos-ns-exec` does this job.
 
 ## Architecture
 

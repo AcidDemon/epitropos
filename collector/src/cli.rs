@@ -7,9 +7,7 @@ use std::path::PathBuf;
 use crate::error::CollectorError;
 
 pub enum Command {
-    Serve {
-        config_path: PathBuf,
-    },
+    Serve,
     Enroll {
         sender_name: String,
         ttl: Option<u64>,
@@ -39,15 +37,11 @@ pub fn parse(args: &[String]) -> Result<Command, CollectorError> {
     }
 
     match args[1].as_str() {
-        "serve" => {
-            let config_path = find_flag_value(args, "--config")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/etc/epitropos-collector/collector.toml"));
-            Ok(Command::Serve { config_path })
-        }
+        "serve" => Ok(Command::Serve),
         "enroll" => {
             let sender_name = args
                 .get(2)
+                .filter(|n| !n.starts_with('-'))
                 .ok_or_else(|| CollectorError::Usage("enroll requires <sender-name>".into()))?
                 .clone();
             let ttl = find_flag_value(args, "--ttl-seconds").and_then(|s| s.parse().ok());
@@ -56,6 +50,7 @@ pub fn parse(args: &[String]) -> Result<Command, CollectorError> {
         "revoke" => {
             let sender_name = args
                 .get(2)
+                .filter(|n| !n.starts_with('-'))
                 .ok_or_else(|| CollectorError::Usage("revoke requires <sender-name>".into()))?
                 .clone();
             let force = args.iter().any(|a| a == "--force");
@@ -80,6 +75,11 @@ pub fn parse(args: &[String]) -> Result<Command, CollectorError> {
     }
 }
 
+/// `--config PATH`, accepted by every subcommand. An explicit path must exist.
+pub fn config_flag(args: &[String]) -> Option<PathBuf> {
+    find_flag_value(args, "--config").map(PathBuf::from)
+}
+
 fn find_flag_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
@@ -87,10 +87,10 @@ fn find_flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn usage() -> String {
-    "Usage: epitropos-collector <command> [options]\n\
+    "Usage: epitropos-collector <command> [--config PATH] [options]\n\
      \n\
      Commands:\n\
-       serve [--config PATH]        Run the HTTP server\n\
+       serve                        Run the HTTP server\n\
        enroll <sender-name>         Generate enrollment token\n\
        revoke <sender-name>         Remove sender from pinned set\n\
        list                         List enrolled senders\n\
@@ -112,7 +112,16 @@ mod tests {
     #[test]
     fn parse_serve() {
         let cmd = parse(&args(&["bin", "serve"])).unwrap();
-        assert!(matches!(cmd, Command::Serve { .. }));
+        assert!(matches!(cmd, Command::Serve));
+    }
+
+    #[test]
+    fn config_flag_is_read_for_any_subcommand() {
+        let a = args(&["bin", "list", "--config", "/x.toml"]);
+        assert!(matches!(parse(&a).unwrap(), Command::List));
+        assert_eq!(config_flag(&a), Some(PathBuf::from("/x.toml")));
+        assert_eq!(config_flag(&args(&["bin", "keygen"])), None);
+        assert!(parse(&args(&["bin", "enroll", "--config", "/x.toml", "a"])).is_err());
     }
 
     #[test]

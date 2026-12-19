@@ -1,10 +1,6 @@
-//! Structured journald emission for sentinel matches.
+//! Match alerts: structured journald fields on Linux, syslog(3) elsewhere.
 
 #![allow(dead_code)]
-
-use std::os::unix::net::UnixDatagram;
-
-const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 
 pub struct MatchEvent<'a> {
     pub rule_id: &'a str,
@@ -18,7 +14,11 @@ pub struct MatchEvent<'a> {
     pub matched_text: &'a str,
 }
 
+#[cfg(target_os = "linux")]
 pub fn emit_match(ev: &MatchEvent) {
+    use std::os::unix::net::UnixDatagram;
+    const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+
     let priority = match ev.severity {
         "critical" => "2",
         "high" => "4",
@@ -59,4 +59,34 @@ pub fn emit_match(ev: &MatchEvent) {
         return;
     };
     let _ = sock.send_to(payload.as_bytes(), JOURNAL_SOCKET);
+}
+
+/// syslog(3) on OpenBSD is sendsyslog(2), which pledge("stdio") allows; the
+/// journald socket would need "unix". LOG_AUTHPRIV lands in /var/log/secure
+/// (0600) and keeps the matched session text out of world-readable
+/// /var/log/messages.
+#[cfg(not(target_os = "linux"))]
+pub fn emit_match(ev: &MatchEvent) {
+    let priority = match ev.severity {
+        "critical" => libc::LOG_CRIT,
+        "high" => libc::LOG_WARNING,
+        _ => libc::LOG_NOTICE,
+    };
+    // {:?} escapes NUL and control characters in the sender-supplied fields.
+    let msg = format!(
+        "sentinel: {} matched in session {:?} at t={:.3} severity={} category={} part={} user={:?} host={:?} match={:?}",
+        ev.rule_id,
+        ev.session_id,
+        ev.t,
+        ev.severity,
+        ev.category,
+        ev.part,
+        ev.user,
+        ev.host,
+        ev.matched_text
+    );
+    let Ok(msg) = std::ffi::CString::new(msg) else {
+        return;
+    };
+    unsafe { libc::syslog(libc::LOG_AUTHPRIV | priority, c"%s".as_ptr(), msg.as_ptr()) };
 }

@@ -61,16 +61,11 @@ impl SignalState {
             libc::SIGHUP,
             libc::SIGINT,
         ] {
-            let sa = libc::sigaction {
-                sa_sigaction: signal_handler as *const () as libc::sighandler_t,
-                sa_mask: unsafe {
-                    let mut mask = std::mem::zeroed();
-                    libc::sigemptyset(&mut mask);
-                    mask
-                },
-                sa_flags: libc::SA_RESTART,
-                sa_restorer: None,
-            };
+            // Zeroed, not a literal: the struct's fields differ between OSes.
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = signal_handler as *const () as libc::sighandler_t;
+            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+            sa.sa_flags = libc::SA_RESTART;
             if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } < 0 {
                 unsafe {
                     libc::close(pipe_read);

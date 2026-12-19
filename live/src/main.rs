@@ -1,9 +1,13 @@
 mod discover;
+mod sandbox;
 mod stream;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "linux")]
 const DEFAULT_LIVE_DIR: &str = "/run/epitropos/live";
+#[cfg(target_os = "openbsd")]
+const DEFAULT_LIVE_DIR: &str = "/var/run/epitropos/live";
 
 static CTRL_C_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -62,6 +66,7 @@ fn cmd_list(args: &[String]) {
     }
 
     let identity = load_identity(identity_path);
+    confine(&dir);
     let sessions = discover::list_sessions(std::path::Path::new(&dir), &identity);
     if sessions.is_empty() {
         eprintln!("No active sessions.");
@@ -114,6 +119,7 @@ fn cmd_watch(args: &[String]) {
     }
 
     let identity = load_identity(identity_path);
+    confine(&dir);
 
     let sid = match session_id {
         Some(s) => s,
@@ -161,6 +167,14 @@ fn cmd_watch(args: &[String]) {
             eprintln!("\nepitropos-live: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+/// OpenBSD: past the identity, nothing but the live directory, read-only.
+fn confine(dir: &str) {
+    if let Err(e) = sandbox::unveil(dir, "r").and_then(|()| sandbox::pledge("stdio rpath")) {
+        eprintln!("epitropos-live: {e}");
+        std::process::exit(1);
     }
 }
 

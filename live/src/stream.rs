@@ -14,62 +14,30 @@ pub fn stream_session(
     ctrl_c: &std::sync::atomic::AtomicBool,
     identity: &age::x25519::Identity,
 ) -> Result<StreamResult, String> {
-    use inotify::{Inotify, WatchMask};
     use std::sync::atomic::Ordering;
-
-    let mut inotify = Inotify::init().map_err(|e| format!("inotify_init: {e}"))?;
-    inotify
-        .watches()
-        .add(path, WatchMask::MODIFY | WatchMask::DELETE_SELF)
-        .map_err(|e| format!("inotify watch: {e}"))?;
 
     let mut file = std::fs::File::open(path).map_err(|e| format!("open: {e}"))?;
     let mut carry: Vec<u8> = Vec::new();
     let mut records_played: u64 = 0;
-    let mut event_buf = [0u8; 4096];
 
-    read_available(&mut file, &mut carry);
-    records_played += drain_frames(&mut carry, identity, sink);
-
+    // Polled: the proxy only ever appends, and removes the file when the
+    // session ends. Checked before the read so the last records still play.
     loop {
-        if ctrl_c.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let mut deleted = false;
-
-        match inotify.read_events(&mut event_buf) {
-            Ok(events) => {
-                for event in events {
-                    if event.mask.contains(inotify::EventMask::DELETE_SELF) {
-                        deleted = true;
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !path.exists() {
-                    deleted = true;
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            Err(e) => return Err(format!("inotify read: {e}")),
-        }
-
+        let deleted = !path.exists();
         read_available(&mut file, &mut carry);
         records_played += drain_frames(&mut carry, identity, sink);
-
-        if deleted {
+        if deleted || ctrl_c.load(Ordering::Relaxed) {
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     Ok(StreamResult { records_played })
 }
 
 /// Read all bytes currently available from `file` (from its current offset to
-/// EOF) and append them to `carry`. On the next MODIFY the file has grown and
-/// reading resumes from where it stopped.
+/// EOF) and append them to `carry`. Once the file has grown, reading resumes
+/// from where it stopped.
 fn read_available(file: &mut std::fs::File, carry: &mut Vec<u8>) {
     let mut buf = [0u8; 8192];
     loop {
@@ -188,10 +156,14 @@ mod tests {
     }
 
     #[test]
-    fn play_record_ignores_in_records() {
-        let line = r#"{"kind":"in","t":0.5,"b":"eA=="}"#;
-        let mut buf = Vec::new();
-        assert!(play_record(line, &mut buf).is_none());
+    fn play_record_ignores_in_and_err_records() {
+        for line in [
+            r#"{"kind":"in","t":0.5,"b":"eA=="}"#,
+            r#"{"kind":"err","t":0.5,"b":"eA=="}"#,
+        ] {
+            let mut buf = Vec::new();
+            assert!(play_record(line, &mut buf).is_none());
+        }
     }
 
     /// Encrypt one record to `[u32 len][age blob]`, mirroring the proxy's

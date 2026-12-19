@@ -1,97 +1,60 @@
-use std::fs;
 use std::os::unix::io::RawFd;
 
-use libc::{F_GETFD, F_SETFD, FD_CLOEXEC, O_NOCTTY, O_RDWR};
+use libc::{F_GETFD, F_SETFD, FD_CLOEXEC};
 
 pub struct Pty {
     pub master: RawFd,
-    pub slave_path: String,
+    pub slave: RawFd,
 }
 
 impl Pty {
-    /// Allocate a new PTY pair, returning a `Pty` with the master fd and
-    /// slave device path.
+    /// Allocate a new PTY pair, both ends close-on-exec. The caller owns and
+    /// closes the slave; the master is closed on drop.
     pub fn open() -> Result<Self, String> {
-        // Open a new PTY master.
-        let master = unsafe { libc::posix_openpt(O_RDWR | O_NOCTTY) };
-        if master < 0 {
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } != 0
+        {
             return Err(format!(
-                "posix_openpt failed: {}",
+                "openpty failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-
-        // Set O_CLOEXEC on the master fd so it does not leak across exec.
-        let flags = unsafe { libc::fcntl(master, F_GETFD) };
-        if flags < 0 {
-            unsafe { libc::close(master) };
-            return Err(format!(
-                "fcntl(F_GETFD) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if unsafe { libc::fcntl(master, F_SETFD, flags | FD_CLOEXEC) } < 0 {
-            unsafe { libc::close(master) };
-            return Err(format!(
-                "fcntl(F_SETFD, O_CLOEXEC) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        // Grant access to the slave device.
-        if unsafe { libc::grantpt(master) } < 0 {
-            unsafe { libc::close(master) };
-            return Err(format!(
-                "grantpt failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        // Unlock the slave device so it can be opened.
-        if unsafe { libc::unlockpt(master) } < 0 {
-            unsafe { libc::close(master) };
-            return Err(format!(
-                "unlockpt failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        let slave_path = {
-            let mut buf = [0u8; 256];
-            let ret = unsafe {
-                libc::ptsname_r(master, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
-            };
-            if ret != 0 {
-                unsafe { libc::close(master) };
-                return Err(format!(
-                    "ptsname_r failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+        for fd in [master, slave] {
+            let flags = unsafe { libc::fcntl(fd, F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) } < 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err(format!("fcntl(FD_CLOEXEC) on pty failed: {err}"));
             }
-            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            String::from_utf8(buf[..len].to_vec()).map_err(|e| {
-                unsafe { libc::close(master) };
-                format!("ptsname_r: invalid UTF-8: {e}")
-            })?
-        };
-
-        Ok(Pty { master, slave_path })
-    }
-
-    /// Open the slave side of the PTY pair and return its fd.
-    pub fn open_slave(&self) -> Result<RawFd, String> {
-        let path = std::ffi::CString::new(self.slave_path.as_bytes())
-            .map_err(|e| format!("invalid slave path: {e}"))?;
-        let fd = unsafe { libc::open(path.as_ptr(), O_RDWR | O_NOCTTY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(format!(
-                "open slave PTY '{}' failed: {}",
-                self.slave_path,
-                std::io::Error::last_os_error()
-            ));
         }
-        Ok(fd)
+        Ok(Pty { master, slave })
     }
+}
+
+/// Path of the slave device, for utmp.
+#[cfg(target_os = "linux")]
+pub fn slave_path(master: RawFd) -> Result<String, String> {
+    let mut buf = [0u8; 256];
+    let ret = unsafe { libc::ptsname_r(master, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if ret != 0 {
+        return Err(format!(
+            "ptsname_r failed: {}",
+            std::io::Error::from_raw_os_error(ret)
+        ));
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..len].to_vec()).map_err(|e| format!("ptsname_r: invalid UTF-8: {e}"))
 }
 
 impl Drop for Pty {
@@ -136,10 +99,10 @@ pub fn set_terminal_size(fd: RawFd, cols: u16, rows: u16) -> Result<(), String> 
     Ok(())
 }
 
-/// Close all file descriptors >= `min_fd` by enumerating `/proc/self/fd`,
-/// except `keep` if provided. `keep` lets a post-fork child preserve one fd
-/// (e.g. an exec-sync pipe write end) across the hygiene sweep that must
-/// survive until `execv`.
+/// Close all file descriptors >= `min_fd`, except `keep` if provided. `keep`
+/// lets a post-fork child preserve one fd (e.g. an exec-sync pipe write end)
+/// across the hygiene sweep that must survive until `execv`.
+#[cfg(target_os = "linux")]
 pub fn close_fds_above(min_fd: RawFd, keep: Option<RawFd>) -> Result<(), String> {
     // close_range(2) needs no /proc and cannot partially succeed. When `keep`
     // sits inside the range we close around it, in two calls.
@@ -167,7 +130,7 @@ pub fn close_fds_above(min_fd: RawFd, keep: Option<RawFd>) -> Result<(), String>
     // fatal, not ignorable: silently closing nothing would leave the recorded
     // shell holding the katagrapho pipe write end and the PTY master, which is
     // exactly the isolation this function exists to guarantee.
-    let dir = match fs::read_dir("/proc/self/fd") {
+    let dir = match std::fs::read_dir("/proc/self/fd") {
         Ok(d) => d,
         Err(e) => return Err(format!("close_fds_above: /proc/self/fd: {e}")),
     };
@@ -187,6 +150,26 @@ pub fn close_fds_above(min_fd: RawFd, keep: Option<RawFd>) -> Result<(), String>
         unsafe {
             libc::close(fd);
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "openbsd")]
+pub fn close_fds_above(min_fd: RawFd, keep: Option<RawFd>) -> Result<(), String> {
+    let from = match keep {
+        Some(k) if k >= min_fd => {
+            for fd in min_fd..k {
+                unsafe { libc::close(fd) };
+            }
+            k + 1
+        }
+        _ => min_fd,
+    };
+    // EBADF: nothing open at or above `from`.
+    if unsafe { libc::closefrom(from) } != 0
+        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+    {
+        return Err(format!("closefrom: {}", std::io::Error::last_os_error()));
     }
     Ok(())
 }

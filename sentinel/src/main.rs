@@ -4,6 +4,7 @@ use epitropos_sentinel::engine::{self, AnalysisContext, ManifestHeader};
 use epitropos_sentinel::error::SentinelError;
 use epitropos_sentinel::events::EventsSidecar;
 use epitropos_sentinel::rules::RuleSet;
+use epitropos_sentinel::sandbox;
 use epitropos_sentinel::signing::KeyPair;
 use epitropos_sentinel::watcher;
 use std::path::{Path, PathBuf};
@@ -208,8 +209,16 @@ fn cmd_analyze(args: &[String]) -> Result<(), SentinelError> {
     let identity = load_age_identity(&cfg.keys.age_identity)?;
     let signing = KeyPair::load(&cfg.keys.signing_key, &cfg.keys.signing_pub)?;
 
-    let header = read_manifest_header(&manifest_path)?;
     let recording = strip_manifest_suffix(&manifest_path);
+    let chain_paths = ChainPaths::new(cfg.chain.head_path.clone());
+    // unveil only reaches into directories that already exist
+    std::fs::create_dir_all(dir_of(&chain_paths.head))
+        .map_err(|e| SentinelError::Chain(format!("mkdir: {e}")))?;
+    let mut paths = chain_unveil(&chain_paths).to_vec();
+    paths.push((dir_of(&recording), "rwc"));
+    sandbox::restrict(&paths, "stdio rpath wpath cpath fattr flock")?;
+
+    let header = read_manifest_header(&manifest_path)?;
     if !recording.exists() {
         return Err(SentinelError::Events(format!(
             "recording not found at {}",
@@ -227,6 +236,23 @@ fn cmd_analyze(args: &[String]) -> Result<(), SentinelError> {
     let out = engine::analyze_recording(&ctx, &recording, &header, force)?;
     println!("analyzed -> {}", out.display());
     Ok(())
+}
+
+/// The chain's own files writable, the rest of their directory read-only: a
+/// signing key or age identity kept next to head.hash cannot be replaced.
+fn chain_unveil(c: &ChainPaths) -> [(&Path, &'static str); 4] {
+    [
+        (dir_of(&c.head), "r"),
+        (&c.head, "rwc"),
+        (&c.lock, "rwc"),
+        (&c.tmp, "rwc"),
+    ]
+}
+
+fn dir_of(p: &Path) -> &Path {
+    p.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 fn strip_manifest_suffix(p: &Path) -> PathBuf {
@@ -266,6 +292,7 @@ fn cmd_verify(args: &[String]) -> Result<(), SentinelError> {
     }
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&pub_bytes);
+    sandbox::restrict(&[(Path::new(path), "r")], "stdio rpath")?;
 
     let sc = EventsSidecar::load_from(Path::new(path))?;
     sc.verify(&arr)?;
@@ -287,6 +314,7 @@ fn cmd_verify_chain(args: &[String]) -> Result<(), SentinelError> {
     arr.copy_from_slice(&pub_bytes);
 
     let head = chain::read_head(&ChainPaths::new(cfg.chain.head_path.clone()))?;
+    sandbox::restrict(&[(&cfg.storage.dir, "r")], "stdio rpath")?;
 
     // Load + verify every sidecar, mapping this_events_hash -> prev_events_hash.
     let mut links: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -372,6 +400,11 @@ fn cmd_serve(args: &[String]) -> Result<(), SentinelError> {
         std::fs::create_dir_all(parent).map_err(|e| SentinelError::Chain(format!("mkdir: {e}")))?;
     }
     let _ = chain::read_head(&chain_paths)?;
+
+    // Rules, identity and keys are in memory now.
+    let mut paths = chain_unveil(&chain_paths).to_vec();
+    paths.push((&cfg.storage.dir, "rwc"));
+    sandbox::restrict(&paths, "stdio rpath wpath cpath fattr flock")?;
 
     eprintln!("epitropos-sentinel: watching {}", cfg.storage.dir.display());
     eprintln!("epitropos-sentinel: {} rules loaded", rules.rules.len());

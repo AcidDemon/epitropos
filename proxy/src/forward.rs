@@ -12,9 +12,38 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[path = "sandbox.rs"]
+mod sandbox;
+
 const STATE_DIR: &str = "/var/lib/epitropos-forward";
 const DEFAULT_HEAD_LOG: &str = "/var/lib/katagrapho/head.hash.log";
+const SIGNING_PUB: &str = "/var/lib/katagrapho/signing.pub";
 const DEFAULT_RECORDING_ROOT: &str = "/var/log/ssh-sessions";
+
+/// OpenBSD: the files enroll and push touch, and the network. DNS only when
+/// the collector is not an IP literal, such as 127.0.0.1:8444.
+fn sandbox_forward(collector: &str) -> Result<(), String> {
+    sandbox::unveil(STATE_DIR, "rwc")?;
+    sandbox::unveil(DEFAULT_HEAD_LOG, "r")?;
+    sandbox::unveil(SIGNING_PUB, "r")?;
+    sandbox::unveil(DEFAULT_RECORDING_ROOT, "r")?;
+    let host = collector.rsplit_once(':').map_or(collector, |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        sandbox::pledge("stdio rpath wpath cpath inet")
+    } else {
+        sandbox::pledge("stdio rpath wpath cpath inet dns")
+    }
+}
+
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..len]).trim().to_string())
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -187,25 +216,23 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
     let expect_fp =
         find_flag(args, "--expect-fingerprint").ok_or("--expect-fingerprint required")?;
 
+    // Before unveil: a directory created after it would stay hidden.
     fs::create_dir_all(STATE_DIR).map_err(|e| format!("mkdir {STATE_DIR}: {e}"))?;
+    sandbox_forward(&collector)?;
 
     // Generate sender TLS cert if it doesn't exist.
     let cert_path = PathBuf::from(STATE_DIR).join("cert.pem");
     let key_path = PathBuf::from(STATE_DIR).join("key.pem");
     if !cert_path.exists() {
         eprintln!("Generating sender TLS certificate...");
-        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
-            .unwrap_or_else(|_| "localhost".into())
-            .trim()
-            .to_string();
+        let hostname = hostname().unwrap_or_else(|| "localhost".into());
         generate_self_signed(&cert_path, &key_path, &hostname)?;
     }
 
     let tls_cert_pem = fs::read_to_string(&cert_path).map_err(|e| format!("read cert: {e}"))?;
 
     // Read katagrapho signing.pub.
-    let signing_pub = fs::read("/var/lib/katagrapho/signing.pub")
-        .map_err(|e| format!("read signing.pub: {e}"))?;
+    let signing_pub = fs::read(SIGNING_PUB).map_err(|e| format!("read signing.pub: {e}"))?;
     if signing_pub.len() != 32 {
         return Err(format!(
             "signing.pub must be 32 bytes, got {}",
@@ -213,10 +240,7 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let sender_name = fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap_or_else(|_| "unknown".into())
-        .trim()
-        .to_string();
+    let sender_name = hostname().unwrap_or_else(|| "unknown".into());
 
     let expect_fp_clean = expect_fp
         .strip_prefix("SHA256:")
@@ -334,6 +358,15 @@ fn find_recording(user_dir: &Path, session_id: &str, part: u32) -> Option<String
         .min()
 }
 
+/// How many head-log lines are shipped: up to the one whose manifest hash (the
+/// fifth field, in the legacy and the signed line alike) is `last_shipped`.
+fn shipped_lines(lines: &[&str], last_shipped: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.split_whitespace().nth(4) == Some(last_shipped))
+        .map_or(0, |i| i + 1)
+}
+
 /// Exit codes push uses so the operator (and the timer's OnFailure) can tell a
 /// transient outage from something retrying will never fix. 1 stays "retry me".
 const EXIT_PERMANENT: i32 = 3;
@@ -428,17 +461,7 @@ fn cmd_push(_args: &[String]) -> Result<(), String> {
     let log_content = fs::read_to_string(&head_log).map_err(|e| format!("read head log: {e}"))?;
     let lines: Vec<&str> = log_content.lines().collect();
 
-    let start_idx = if last_shipped == "0".repeat(64) {
-        0
-    } else {
-        lines
-            .iter()
-            .position(|l| l.ends_with(&last_shipped))
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    };
-
-    let pending = &lines[start_idx..];
+    let pending = &lines[shipped_lines(&lines, &last_shipped)..];
     if pending.is_empty() {
         eprintln!("Nothing to ship.");
         return Ok(());
@@ -449,6 +472,7 @@ fn cmd_push(_args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|_| "localhost:8443".into())
         .trim()
         .to_string();
+    sandbox_forward(&collector_addr)?;
 
     // Pin the collector cert saved at enrollment and present our client cert.
     let collector_pem = fs::read(PathBuf::from(STATE_DIR).join("collector.pem"))
@@ -612,17 +636,8 @@ fn cmd_status(_args: &[String]) -> Result<(), String> {
         "0".repeat(64)
     };
 
-    let shipped = if last == "0".repeat(64) {
-        0
-    } else if head_log.exists() {
-        let c = fs::read_to_string(&head_log).unwrap_or_default();
-        c.lines()
-            .position(|l| l.ends_with(&last))
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let c = fs::read_to_string(&head_log).unwrap_or_default();
+    let shipped = shipped_lines(&c.lines().collect::<Vec<_>>(), &last);
 
     println!("Total:   {total}");
     println!("Shipped: {shipped}");
@@ -634,6 +649,32 @@ fn cmd_status(_args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
+
+    /// katagrapho's signed lines end in log_prev, log_hash and a signature, so
+    /// the manifest hash is not at the end; a cursor that missed it restarted
+    /// every push at line 0 and never got past the first 16 entries.
+    #[test]
+    fn resume_cursor_finds_signed_and_legacy_lines() {
+        let h = |i: usize| format!("{i:064x}");
+        let mut log = vec![format!("2026-12-13T00:00:00Z u s0 0 {}", h(100))];
+        for i in 1..17 {
+            log.push(format!(
+                "2026-12-13T00:00:00Z u s{i} 0 {} {} {} c2ln",
+                h(100 + i),
+                h(200 + i),
+                h(300 + i)
+            ));
+        }
+        let lines: Vec<&str> = log.iter().map(String::as_str).collect();
+        assert_eq!(shipped_lines(&lines, &"0".repeat(64)), 0);
+        assert_eq!(shipped_lines(&lines, &h(100)), 1);
+        assert_eq!(shipped_lines(&lines, &h(116)), 17);
+        assert_eq!(
+            shipped_lines(&lines, &h(116 + 200)),
+            0,
+            "log_hash is no cursor"
+        );
+    }
 
     #[test]
     fn find_recording_derives_real_suffix_and_skips_sidecars() {

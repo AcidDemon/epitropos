@@ -51,6 +51,20 @@ impl FlushBuffer {
         left.as_millis().clamp(50, 3_600_000) as libc::c_int + 1
     }
 
+    /// How much more fits before the cap fails the recording. A pipe session
+    /// reads no more than this allows and waits for `fd` to drain instead.
+    pub fn room(&self) -> usize {
+        self.max_size.saturating_sub(self.buf.len())
+    }
+
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
     #[allow(dead_code)]
     pub fn is_broken(&self) -> bool {
         self.broken
@@ -125,8 +139,30 @@ impl Write for FlushBuffer {
         Ok(data.len())
     }
 
+    /// All of it, unlike the inherent flush, which stops when the sink is
+    /// full: this one runs at session end, right before the write end is
+    /// closed. Bounded like main's wait for katagrapho, which can be stalled.
     fn flush(&mut self) -> std::io::Result<()> {
-        FlushBuffer::flush(self).map_err(std::io::Error::other)
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            FlushBuffer::flush(self).map_err(std::io::Error::other)?;
+            if self.buf.is_empty() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::other(format!(
+                    "katagrapho took nothing for 30s: the last {} bytes of records are lost",
+                    self.buf.len()
+                )));
+            }
+            let mut p = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, left.as_millis().min(1000) as libc::c_int) };
+        }
     }
 }
 
@@ -361,6 +397,36 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// Session end: everything still buffered must reach a katagrapho that is
+    /// behind, before the write end is closed. Stopping at the first EAGAIN
+    /// lost the tail of big transfers.
+    #[test]
+    fn the_final_flush_waits_for_a_slow_sink() {
+        let fds = stalled_pipe();
+        let reader = std::thread::spawn(move || {
+            let mut got = 0usize;
+            let mut b = [0u8; 4096];
+            for i in 0u32.. {
+                if i % 8 == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let n = unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), b.len()) };
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            got
+        });
+        let mut buf = FlushBuffer::new(fds[1], 60);
+        let data = vec![b'x'; 1 << 20];
+        Write::write_all(&mut buf, &data).unwrap();
+        Write::flush(&mut buf).unwrap();
+        unsafe { libc::close(fds[1]) };
+        assert_eq!(reader.join().unwrap(), data.len());
+        unsafe { libc::close(fds[0]) };
     }
 
     #[test]

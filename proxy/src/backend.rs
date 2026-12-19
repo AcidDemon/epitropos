@@ -313,6 +313,7 @@ mod tests {
     /// runs in a copy of this test binary: the child re-enters this test with
     /// the variable set, installs the filter, drops the mirror and exits 0. A
     /// syscall the filter does not allow would kill it with SIGSYS instead.
+    /// On OpenBSD the same goes for the recorder's unveil and pledge (SIGABRT).
     #[test]
     fn mirror_is_removed_under_the_seccomp_filter() {
         const VAR: &str = "EPITROPOS_TEST_MIRROR_UNDER_SECCOMP";
@@ -322,7 +323,16 @@ mod tests {
             m.write_all(b"{\"kind\":\"out\"}\n").unwrap();
             // proof for the parent that this branch ran at all
             std::fs::write(format!("{path}.ran"), b"").unwrap();
+            #[cfg(target_os = "linux")]
             crate::seccomp::install_filter();
+            #[cfg(target_os = "openbsd")]
+            {
+                let dir = std::path::Path::new(&path).parent().unwrap();
+                crate::sandbox::unveil(dir.to_str().unwrap(), "wc").unwrap();
+                crate::sandbox::pledge(crate::SETUP_PROMISES).unwrap();
+                crate::process::isolate_recorder().unwrap();
+                crate::sandbox::pledge(&crate::recorder_promises(true, true, false)).unwrap();
+            }
             drop(m);
             unsafe { libc::_exit(0) };
         }

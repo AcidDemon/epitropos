@@ -29,6 +29,7 @@ fn allowed_syscalls() -> Vec<u32> {
         20,  // writev
         21,  // access
         24,  // sched_yield
+        25,  // mremap (realloc of a large buffer)
         32,  // dup
         33,  // dup2
         35,  // nanosleep
@@ -73,6 +74,7 @@ fn allowed_syscalls() -> Vec<u32> {
         222, // mmap
         226, // mprotect
         215, // munmap
+        216, // mremap (realloc of a large buffer)
         214, // brk
         134, // rt_sigaction
         135, // rt_sigprocmask
@@ -289,6 +291,30 @@ mod tests {
             assert!(!syscalls.contains(&435), "clone3 should not be allowed");
             assert!(!syscalls.contains(&117), "ptrace should not be allowed");
         }
+    }
+
+    /// A pipe session's buffers grow by realloc, which moves large blocks
+    /// with mremap. Run under the real filter in a copy of this test binary,
+    /// as the filter cannot be undone; SIGSYS there fails the test here.
+    #[test]
+    fn a_large_realloc_survives_the_filter() {
+        const VAR: &str = "EPITROPOS_TEST_REALLOC_UNDER_SECCOMP";
+        if std::env::var_os(VAR).is_some() {
+            let mut v = vec![1u8; 1 << 20];
+            install_filter();
+            v.reserve(8 << 20);
+            v.resize(8 << 20, 2);
+            unsafe { libc::_exit(i32::from(v[0]) + 41) };
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "seccomp::tests::a_large_realloc_survives_the_filter",
+            ])
+            .env(VAR, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42), "{status}");
     }
 
     #[test]

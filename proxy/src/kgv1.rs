@@ -1,5 +1,5 @@
 //! Writer for the katagrapho-v1 stream format. Each record is a JSON
-//! object on its own line. Record kinds: header, out, in, resize, chunk.
+//! object on its own line. Record kinds: header, out, in, err, resize, chunk.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -18,6 +18,9 @@ pub struct HeaderFields<'a> {
     pub started_unix: f64,
     pub cols: u16,
     pub rows: u16,
+    /// "pty", or "pipe" when sshd gave the session no terminal (cols and rows
+    /// are 0 then). Absent in older recordings, which are all "pty".
+    pub mode: &'a str,
     pub shell: &'a str,
     pub epitropos_version: &'a str,
     pub epitropos_commit: &'a str,
@@ -40,6 +43,7 @@ pub fn write_header<W: Write>(w: &mut W, h: &HeaderFields) -> std::io::Result<()
         "started": h.started_unix,
         "cols": h.cols,
         "rows": h.rows,
+        "mode": h.mode,
         "shell": h.shell,
         "epitropos_version": h.epitropos_version,
         "epitropos_commit": h.epitropos_commit,
@@ -58,18 +62,10 @@ pub fn write_header<W: Write>(w: &mut W, h: &HeaderFields) -> std::io::Result<()
     write_value(w, &v)
 }
 
-pub fn write_out<W: Write>(w: &mut W, t: f64, data: &[u8]) -> std::io::Result<()> {
+/// An "out", "in" or "err" (pipe sessions: the command's stderr) record.
+pub fn write_data<W: Write>(w: &mut W, kind: &str, t: f64, data: &[u8]) -> std::io::Result<()> {
     let v = json!({
-        "kind": "out",
-        "t": t,
-        "b": base64(data),
-    });
-    write_value(w, &v)
-}
-
-pub fn write_in<W: Write>(w: &mut W, t: f64, data: &[u8]) -> std::io::Result<()> {
-    let v = json!({
-        "kind": "in",
+        "kind": kind,
         "t": t,
         "b": base64(data),
     });
@@ -142,7 +138,7 @@ mod tests {
     #[test]
     fn write_out_emits_one_line_with_correct_kind() {
         let mut buf = Vec::new();
-        write_out(&mut buf, 0.5, b"hi").unwrap();
+        write_data(&mut buf, "out", 0.5, b"hi").unwrap();
         let s = String::from_utf8(buf).unwrap();
         assert!(s.ends_with('\n'));
         let v: Value = serde_json::from_str(s.trim()).unwrap();
@@ -178,6 +174,7 @@ mod tests {
             started_unix: 1.0,
             cols: 80,
             rows: 24,
+            mode: "pty",
             shell: "/bin/sh",
             epitropos_version: "0",
             epitropos_commit: "0",

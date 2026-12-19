@@ -539,10 +539,16 @@ version = "0.1.0"
 dependencies = [
  "age",
  "base64 0.22.1",
- "inotify",
  "libc",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "epitropos-reaper"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -552,7 +558,6 @@ dependencies = [
  "age",
  "ed25519-dalek",
  "hex",
- "inotify",
  "libc",
  "rand",
  "regex",

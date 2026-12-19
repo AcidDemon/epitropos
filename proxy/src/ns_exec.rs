@@ -1,12 +1,23 @@
 // epitropos-ns-exec — PID namespace helper.
 // Creates PID + mount namespaces, remounts /proc, drops caps, execs shell.
-// Deployed with cap_sys_admin+ep file capability.
+// Deployed with cap_sys_admin+ep file capability. Linux only; on OpenBSD
+// the recorder isolates itself (process::isolate_recorder).
 
+#[cfg(target_os = "openbsd")]
+fn main() {
+    eprintln!("epitropos-ns-exec: Linux only");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicI32, Ordering};
 
+#[cfg(target_os = "linux")]
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(target_os = "linux")]
 extern "C" fn forward_signal(sig: libc::c_int) {
     let pid = CHILD_PID.load(Ordering::Acquire);
     if pid > 0 {
@@ -14,11 +25,13 @@ extern "C" fn forward_signal(sig: libc::c_int) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn die(msg: &str) -> ! {
     eprintln!("epitropos-ns-exec: {msg}");
     std::process::exit(1);
 }
 
+#[cfg(target_os = "linux")]
 fn has_cap_sys_admin() -> bool {
     #[repr(C)]
     struct CapHeader {
@@ -56,6 +69,7 @@ fn has_cap_sys_admin() -> bool {
 /// flag set, so sudo, su and every other setuid or file-capability program
 /// stop working in the session. That is a jump-host policy, not a default: the
 /// usual recorded session is privileged work.
+#[cfg(target_os = "linux")]
 fn drop_all_caps(no_new_privs: bool) {
     #[repr(C)]
     struct CapHeader {
@@ -99,6 +113,7 @@ fn drop_all_caps(no_new_privs: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     for arg in args.iter().skip(1) {
@@ -191,7 +206,11 @@ fn main() {
                 .chain(std::iter::once(std::ptr::null()))
                 .collect();
 
-            unsafe { libc::execv(c_shell.as_ptr(), argv_ptrs.as_ptr()) };
+            // The Rust runtime ignores it, and that would outlive exec.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::execv(c_shell.as_ptr(), argv_ptrs.as_ptr());
+            }
             die(&format!("execv: {}", std::io::Error::last_os_error()));
         }
         child_pid => {

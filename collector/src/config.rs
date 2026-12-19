@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::error::CollectorError;
 
 const DEFAULT_STORAGE_DIR: &str = "/var/lib/epitropos-collector";
-const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0";
+const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1";
 const DEFAULT_LISTEN_PORT: u16 = 8443;
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 1 << 30; // 1 GiB
 const DEFAULT_TOKEN_TTL_SECONDS: u64 = 900;
@@ -184,6 +184,7 @@ mod tests {
     #[test]
     fn defaults_apply_when_empty() {
         let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.listen.address, "127.0.0.1");
         assert_eq!(cfg.listen.port, DEFAULT_LISTEN_PORT);
         assert_eq!(cfg.storage.dir, PathBuf::from(DEFAULT_STORAGE_DIR));
         assert_eq!(cfg.enrollment.token_ttl_seconds, DEFAULT_TOKEN_TTL_SECONDS);

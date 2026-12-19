@@ -88,15 +88,18 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Fill `buf` with kernel randomness. Reads exactly `buf.len()` bytes from
-/// /dev/urandom — a bounded `read_exact`, never `fs::read` (the device has no
-/// EOF, so reading the whole file loops forever allocating).
+/// Fill `buf` with kernel randomness via getentropy(2): no device node to open,
+/// so it works under unveil and pledge("stdio").
 fn fill_random(buf: &mut [u8]) -> Result<(), CollectorError> {
-    use std::io::Read;
-    let mut f = fs::File::open("/dev/urandom")
-        .map_err(|e| CollectorError::Enroll(format!("open urandom: {e}")))?;
-    f.read_exact(buf)
-        .map_err(|e| CollectorError::Enroll(format!("read urandom: {e}")))?;
+    // getentropy caps a single call at 256 bytes
+    for chunk in buf.chunks_mut(256) {
+        if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
+            return Err(CollectorError::Enroll(format!(
+                "getentropy: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
     Ok(())
 }
 

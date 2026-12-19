@@ -17,6 +17,9 @@ pub struct LoopConfig {
     /// the next flush fails.
     pub kata_pid: libc::pid_t,
     pub record_input: bool,
+    /// The connection to epitropos-reaper, -1 without one. It must stay quiet
+    /// for the whole session.
+    pub reaper: RawFd,
 }
 
 pub struct LoopResult {
@@ -28,6 +31,9 @@ pub struct LoopResult {
     /// not because the shell exited on its own. Drives `end_reason` in the
     /// audit trail — without it a killed session is journalled as "eof".
     pub terminated_by_signal: bool,
+    /// epitropos-reaper hung up, failed or spoke out of turn: nothing follows
+    /// the session's processes any more, so it was ended.
+    pub reaper_lost: bool,
 }
 
 /// How long the shell gets to honour the SIGTERM we forwarded before we
@@ -38,14 +44,14 @@ pub struct LoopResult {
 /// ponytail: 2s flat, polled at 50ms — it runs once per session at teardown
 /// so the wakeups are free. Make it a config knob only if a real shell is
 /// found needing longer to clean up.
-const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-enum WriteError {
+pub(crate) enum WriteError {
     BrokenPipe,
     Other,
 }
 
-fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), WriteError> {
+pub(crate) fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), WriteError> {
     let mut offset = 0;
     while offset < data.len() {
         let n = unsafe {
@@ -113,18 +119,20 @@ fn drain_pty(
         let data = &buf[..n as usize];
         drained += data.len();
         // Record before forwarding, so a read that the writer rejects never
-        // reaches the user. See the note in `run`'s POLLIN branch.
-        if !*recording_failed {
-            match recorder.write_output(writer, data) {
-                Ok(bytes) => {
-                    let _ = recorder.write_raw(extra, &bytes);
-                    let _ = recorder.maybe_flush_chunk(writer);
-                }
-                Err(e) => {
-                    *recording_failed = true;
-                    *failure_reason = Some(e);
-                    break;
-                }
+        // reaches the user. See the note in `run`'s POLLIN branch. Once the
+        // recording has failed, read only to let the writers finish.
+        if *recording_failed {
+            continue;
+        }
+        match recorder.write_output(writer, data) {
+            Ok(bytes) => {
+                let _ = recorder.write_raw(extra, &bytes);
+                let _ = recorder.maybe_flush_chunk(writer);
+            }
+            Err(e) => {
+                *recording_failed = true;
+                *failure_reason = Some(e);
+                break;
             }
         }
         if let Err(WriteError::BrokenPipe) = write_all_fd(user_stdout, data) {
@@ -139,17 +147,23 @@ fn drain_pty(
 /// ponytail: a closed pipe reports EOF to every read, a terminal's EOF
 /// character ends exactly one (and after an unfinished line the first only
 /// flushes it). A batch is queued, so the next 1024 reads see EOF; a reader
-/// that has put the terminal in raw mode sees none. The real fix is to give the
-/// shell a pipe as fd 0 when the proxy's own input is not a terminal.
+/// that has put the terminal in raw mode sees none. Sessions without a
+/// terminal do not get here: they run in pipe_loop.
 fn send_eof(pty_master: RawFd) {
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(pty_master, &mut t) } == 0 && t.c_lflag & libc::ICANON != 0 {
+        // BSD ttys echo the EOF character ("^D\b\b"), Linux does not: queue the
+        // batch with echo off so it stays out of the output on both.
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(pty_master, libc::TCSANOW, &quiet) };
         let _ = write_all_fd(pty_master, &[t.c_cc[libc::VEOF]; 1024]);
+        unsafe { libc::tcsetattr(pty_master, libc::TCSANOW, &t) };
     }
 }
 
 /// Non-blocking waitpid for the katagrapho writer. Returns true if it exited.
-fn kata_exited(kata_pid: libc::pid_t) -> bool {
+pub(crate) fn kata_exited(kata_pid: libc::pid_t) -> bool {
     if kata_pid <= 0 {
         return false;
     }
@@ -159,34 +173,69 @@ fn kata_exited(kata_pid: libc::pid_t) -> bool {
 }
 
 /// Try to reap the shell process. Returns None if not yet exited.
-fn reap_shell(shell_pid: libc::pid_t) -> Option<i32> {
+pub(crate) fn reap_shell(shell_pid: libc::pid_t) -> Option<i32> {
     let mut status: libc::c_int = 0;
     let ret = unsafe { libc::waitpid(shell_pid, &mut status, libc::WNOHANG) };
-    if ret > 0 {
-        if libc::WIFEXITED(status) {
-            Some(libc::WEXITSTATUS(status))
-        } else if libc::WIFSIGNALED(status) {
-            Some(128 + libc::WTERMSIG(status))
-        } else {
-            Some(1)
-        }
+    (ret > 0).then(|| exit_code(status))
+}
+
+pub(crate) fn exit_code(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
     } else {
-        None
+        1
     }
 }
 
-/// Poll for the shell to exit for up to `grace`. Returns its exit code, or
-/// None if it outlived the grace period and needs a SIGKILL.
-fn wait_shell_grace(shell_pid: libc::pid_t, grace: std::time::Duration) -> Option<i32> {
-    let deadline = std::time::Instant::now() + grace;
+/// Wait for the shell to exit, for at most `grace` if given, and keep reading
+/// the PTY meanwhile: nothing else does now, and the last close of the slave
+/// waits for queued output to drain (OpenBSD: up to 5 s, ttywflush). Returns
+/// the exit code, or None if the shell outlived the grace period (or cannot
+/// be waited for).
+#[allow(clippy::too_many_arguments)]
+fn wait_shell(
+    cfg: &LoopConfig,
+    grace: Option<std::time::Duration>,
+    writer: &mut FlushBuffer,
+    recorder: &Recorder,
+    extra: &mut dyn std::io::Write,
+    recording_failed: &mut bool,
+    failure_reason: &mut Option<String>,
+) -> Option<i32> {
+    let deadline = grace.map(|g| std::time::Instant::now() + g);
     loop {
-        if let Some(code) = reap_shell(shell_pid) {
-            return Some(code);
+        let mut status: libc::c_int = 0;
+        match unsafe { libc::waitpid(cfg.shell_pid, &mut status, libc::WNOHANG) } {
+            0 => {}
+            r if r > 0 => return Some(exit_code(status)),
+            _ => return None,
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut ready = libc::pollfd {
+            fd: cfg.pty_master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut ready, 1, 50) };
+        if ready.revents & libc::POLLIN != 0 {
+            drain_pty(
+                cfg.pty_master,
+                cfg.user_stdout,
+                writer,
+                recorder,
+                extra,
+                recording_failed,
+                failure_reason,
+            );
+        }
+        if ready.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            // Hung up: poll returns at once from now on.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -204,9 +253,10 @@ pub fn run(
     let mut failure_reason: Option<String> = None;
     let mut shell_exited = false;
     let mut terminated_by_signal = false;
+    let mut reaper_lost = false;
 
     // pollfds[0] = user_stdin, pollfds[1] = pty_master, pollfds[2] = signal_pipe,
-    // pollfds[3] = user_stdout, watched for errors only
+    // pollfds[3] = user_stdout, watched for errors only, pollfds[4] = reaper
     let mut pollfds = [
         libc::pollfd {
             fd: cfg.user_stdin,
@@ -226,6 +276,11 @@ pub fn run(
         libc::pollfd {
             fd: cfg.user_stdout,
             events: 0,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cfg.reaper,
+            events: libc::POLLIN,
             revents: 0,
         },
     ];
@@ -293,14 +348,14 @@ pub fn run(
                 if !recording_failed && kata_exited(cfg.kata_pid) {
                     recording_failed = true;
                     failure_reason = Some("katagrapho writer exited unexpectedly".to_string());
+                    // Now, before the PTY branch below forwards a read unrecorded.
+                    break 'event_loop;
                 }
             }
 
             if term {
                 // Forward SIGTERM to the shell's entire process group.
-                unsafe {
-                    libc::kill(-cfg.shell_pid, libc::SIGTERM);
-                }
+                crate::process::signal_as_user(-cfg.shell_pid, libc::SIGTERM);
                 // NOT shell_exited: SIGTERM is catchable and ignorable, so the
                 // shell may well still be alive and attached to the PTY. The
                 // teardown below is what actually makes sure it dies.
@@ -324,6 +379,14 @@ pub fn run(
                 }
                 break 'event_loop;
             }
+        }
+
+        // --- Reaper (pollfds[4]) ---
+        // Data, EOF or an error: the session's processes are no longer
+        // followed, so the session ends, as on a recording failure.
+        if pollfds[4].revents != 0 {
+            reaper_lost = true;
+            break 'event_loop;
         }
 
         // --- PTY master (pollfds[1]) ---
@@ -389,9 +452,7 @@ pub fn run(
             }
             if let Err(WriteError::BrokenPipe) = write_all_fd(cfg.user_stdout, data) {
                 // The client is gone, as in the stdout check below.
-                unsafe {
-                    libc::kill(-cfg.shell_pid, libc::SIGHUP);
-                }
+                crate::process::signal_as_user(-cfg.shell_pid, libc::SIGHUP);
                 terminated_by_signal = true;
                 break 'event_loop;
             }
@@ -403,9 +464,7 @@ pub fn run(
         // would have, and let the teardown below make sure it dies.
         // (Not POLLNVAL: an fd that was never open is not a client that left.)
         if pollfds[3].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            unsafe {
-                libc::kill(-cfg.shell_pid, libc::SIGHUP);
-            }
+            crate::process::signal_as_user(-cfg.shell_pid, libc::SIGHUP);
             terminated_by_signal = true;
             break 'event_loop;
         }
@@ -485,13 +544,21 @@ pub fn run(
     // shell is still alive and would otherwise run unrecorded — SIGKILL it (and
     // its group / PID namespace) so nothing survives, and so the blocking
     // waitpid below returns promptly instead of hanging on a live shell.
-    if recording_failed && !shell_exited {
+    if (recording_failed || reaper_lost) && !shell_exited {
         crate::process::terminate_shell(cfg.shell_pid);
     } else if terminated_by_signal && !shell_exited {
         // We only *forwarded* SIGTERM. Give the shell a grace period to honour
         // it, then SIGKILL — the session must not outlive the proxy, and the
-        // blocking waitpid below must not hang on a shell that ignores SIGTERM.
-        match wait_shell_grace(cfg.shell_pid, TERM_GRACE) {
+        // wait below must not hang on a shell that ignores SIGTERM.
+        match wait_shell(
+            cfg,
+            Some(TERM_GRACE),
+            writer,
+            recorder,
+            extra,
+            &mut recording_failed,
+            &mut failure_reason,
+        ) {
             Some(code) => {
                 shell_exit_code = code;
                 shell_exited = true;
@@ -500,18 +567,17 @@ pub fn run(
         }
     }
 
-    // Blocking wait for shell if not yet reaped.
     if !shell_exited {
-        let mut status: libc::c_int = 0;
-        let ret = unsafe { libc::waitpid(cfg.shell_pid, &mut status, 0) };
-        if ret > 0 {
-            shell_exit_code = if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                1
-            };
+        if let Some(code) = wait_shell(
+            cfg,
+            None,
+            writer,
+            recorder,
+            extra,
+            &mut recording_failed,
+            &mut failure_reason,
+        ) {
+            shell_exit_code = code;
         }
     }
 
@@ -522,11 +588,12 @@ pub fn run(
         recording_failed,
         failure_reason,
         terminated_by_signal,
+        reaper_lost,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::asciicinema::Metadata;
     use crate::config::{Chunk, RateLimitAction};
@@ -591,6 +658,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = Recorder::new(
             Metadata {
@@ -628,6 +696,86 @@ mod tests {
 
         std::mem::forget(signals);
         for fd in [stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// katagrapho is dead and PTY output waits in the same poll. None of it may
+    /// reach the user, from the loop or from the teardown's waits.
+    #[test]
+    fn output_after_katagrapho_died_never_reaches_the_user() {
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let kata_pid = unsafe { libc::fork() };
+        assert!(kata_pid >= 0, "fork failed");
+        if kata_pid == 0 {
+            unsafe { libc::_exit(1) };
+        }
+        // Gone, but left for the loop to reap.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        assert_eq!(
+            unsafe { libc::waitid(libc::P_PID, kata_pid as libc::id_t, &mut info, flags) },
+            0
+        );
+
+        let (stdin_r, stdin_w) = pipe();
+        let (pty_r, pty_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let (sink_r, sink_w) = pipe();
+        let (rec_r, rec_w) = pipe();
+        let payload = [b'x'; 1000];
+        assert_eq!(
+            unsafe { libc::write(pty_w, payload.as_ptr().cast(), payload.len()) },
+            payload.len() as isize
+        );
+
+        let _flags = SIGNAL_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        SIGWINCH_RECEIVED.store(false, Ordering::Release);
+        SIGTERM_RECEIVED.store(false, Ordering::Release);
+        SIGCHLD_RECEIVED.store(true, Ordering::Release);
+        assert_eq!(unsafe { libc::write(sig_w, b"C".as_ptr().cast(), 1) }, 1);
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: sink_w,
+            pty_master: pty_r,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid,
+            record_input: false,
+            reaper: -1,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(rec_w, 3600);
+        let mut extra = std::io::sink();
+
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        assert!(result.recording_failed);
+
+        let mut seen = [0u8; 4096];
+        let n = unsafe { libc::read(sink_r, seen.as_mut_ptr().cast(), seen.len()) };
+        assert!(
+            n <= 0,
+            "{n} bytes of unrecorded PTY output were forwarded to the user"
+        );
+
+        std::mem::forget(signals);
+        for fd in [
+            stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, sink_r, sink_w, rec_r, rec_w,
+        ] {
             unsafe { libc::close(fd) };
         }
     }
@@ -676,6 +824,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = Recorder::new(
             Metadata {
@@ -802,6 +951,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = test_recorder();
         let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
@@ -829,6 +979,91 @@ mod tests {
 
         std::mem::forget(signals);
         for fd in [stdin_r, master, sig_r, sig_w, out_r, out_w, sink_r, sink_w] {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// A shell killed while its terminal output piles up must not hold the
+    /// teardown: on OpenBSD the last close of the slave waits up to 5 s for
+    /// queued output, so the waits have to keep reading the master.
+    #[test]
+    fn teardown_keeps_reading_the_pty_while_the_shell_dies() {
+        let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        // The "shell": its terminal's session leader, deaf to SIGTERM, writing
+        // until killed.
+        let shell_pid = unsafe { libc::fork() };
+        assert!(shell_pid >= 0, "fork failed");
+        if shell_pid == 0 {
+            unsafe {
+                libc::close(master);
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY as libc::c_ulong, 0);
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                libc::alarm(30);
+                let junk = [b'x'; 4096];
+                loop {
+                    libc::write(slave, junk.as_ptr().cast(), junk.len());
+                }
+            }
+        }
+        unsafe { libc::close(slave) };
+
+        let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
+        assert!(devnull >= 0);
+        let (stdin_r, stdin_w) = pipe();
+        let (sig_r, sig_w) = pipe();
+        let _flags = SIGNAL_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        SIGWINCH_RECEIVED.store(false, Ordering::Release);
+        SIGCHLD_RECEIVED.store(false, Ordering::Release);
+        SIGTERM_RECEIVED.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { libc::write(sig_w, b"T".as_ptr() as *const libc::c_void, 1) },
+            1
+        );
+
+        let signals = SignalState {
+            pipe_read: sig_r,
+            pipe_write: sig_w,
+        };
+        let cfg = LoopConfig {
+            user_stdin: stdin_r,
+            user_stdout: devnull,
+            pty_master: master,
+            signal_pipe: sig_r,
+            shell_pid,
+            kata_pid: -1,
+            record_input: false,
+            reaper: -1,
+        };
+        let recorder = test_recorder();
+        let mut rl = RateLimiter::new(1_000_000_000, 1_000_000_000, RateLimitAction::Pass);
+        let mut writer = FlushBuffer::new(devnull, 10);
+        let mut extra = std::io::sink();
+
+        let start = std::time::Instant::now();
+        let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+        let elapsed = start.elapsed();
+
+        assert_eq!(result.shell_exit_code, 128 + libc::SIGKILL);
+        assert!(
+            elapsed < TERM_GRACE + std::time::Duration::from_secs(2),
+            "teardown took {elapsed:?}"
+        );
+
+        std::mem::forget(signals);
+        for fd in [stdin_r, stdin_w, master, sig_r, sig_w, devnull] {
             unsafe { libc::close(fd) };
         }
     }
@@ -874,6 +1109,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = test_recorder();
         let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
@@ -944,6 +1180,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = test_recorder();
         let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
@@ -1020,6 +1257,7 @@ mod tests {
             shell_pid,
             kata_pid: -1,
             record_input: false,
+            reaper: -1,
         };
         let recorder = test_recorder();
         let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
@@ -1045,6 +1283,88 @@ mod tests {
             stdin_r, stdin_w, pty_r, pty_w, sig_r, sig_w, out_r, out_w, sink_r, sink_w,
         ] {
             unsafe { libc::close(fd) };
+        }
+    }
+
+    /// A stand-in reaper connection, already hung up or out of step. The
+    /// shutdown reaches the other end even if a child forked by another test
+    /// holds a copy of ours.
+    pub(crate) fn lost_reaper(hang_up: bool) -> RawFd {
+        let mut sp: [RawFd; 2] = [-1, -1];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) },
+            0
+        );
+        unsafe {
+            if hang_up {
+                libc::shutdown(sp[1], libc::SHUT_RDWR);
+            } else {
+                assert_eq!(libc::write(sp[1], b"x\n".as_ptr().cast(), 2), 2);
+            }
+            libc::close(sp[1]);
+        }
+        sp[0]
+    }
+
+    /// The reaper hangs up or says something mid-session: the session ends
+    /// now, shell killed, not when the shell is done (here: SIGALRM in 5 s).
+    #[test]
+    fn losing_the_reaper_ends_the_session() {
+        for hang_up in [true, false] {
+            let (stdin_r, stdin_w) = pipe();
+            let (pty_r, pty_w) = pipe();
+            let (sig_r, sig_w) = pipe();
+            let (sink_r, sink_w) = pipe();
+            let (rec_r, rec_w) = pipe();
+            let reaper = lost_reaper(hang_up);
+            // Holds pty_w: the loop sees the PTY hang up when it dies.
+            let shell_pid = unsafe { libc::fork() };
+            assert!(shell_pid >= 0, "fork failed");
+            if shell_pid == 0 {
+                unsafe {
+                    libc::alarm(5);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            unsafe { libc::close(pty_w) };
+
+            let signals = SignalState {
+                pipe_read: sig_r,
+                pipe_write: sig_w,
+            };
+            let cfg = LoopConfig {
+                user_stdin: stdin_r,
+                user_stdout: sink_w,
+                pty_master: pty_r,
+                signal_pipe: sig_r,
+                shell_pid,
+                kata_pid: -1,
+                record_input: false,
+                reaper,
+            };
+            let recorder = test_recorder();
+            let mut rl = RateLimiter::new(1_000_000, 1_000_000, RateLimitAction::Pass);
+            let mut writer = FlushBuffer::new(rec_w, 3600);
+            let mut extra = std::io::sink();
+
+            let start = std::time::Instant::now();
+            let result = run(&cfg, &signals, &recorder, &mut rl, &mut writer, &mut extra);
+            assert!(
+                result.reaper_lost,
+                "hang_up={hang_up}: the reaper was not missed"
+            );
+            assert!(!result.recording_failed);
+            assert_eq!(result.shell_exit_code, 128 + libc::SIGKILL);
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+
+            std::mem::forget(signals);
+            for fd in [
+                stdin_r, stdin_w, pty_r, sig_r, sig_w, sink_r, sink_w, rec_r, rec_w, reaper,
+            ] {
+                unsafe { libc::close(fd) };
+            }
         }
     }
 }

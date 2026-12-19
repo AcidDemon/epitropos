@@ -47,7 +47,7 @@ where
         let kind = v["kind"].as_str().unwrap_or("").to_string();
         let t = v["t"].as_f64().unwrap_or(0.0);
         let data = match kind.as_str() {
-            "out" | "in" => v["b"]
+            "out" | "err" | "in" => v["b"]
                 .as_str()
                 .and_then(|b64| decode_base64(b64).ok())
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),

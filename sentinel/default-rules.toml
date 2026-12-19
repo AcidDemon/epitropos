@@ -1,7 +1,9 @@
 # The rule set services.epitropos-sentinel ships by default.
 #
-# Patterns are Rust regexes matched against session output: what was typed, as
-# echoed, and what was printed. Two habits keep them from firing on output that
+# Patterns are Rust regexes matched against the ssh command and session output:
+# what was typed, as echoed, and what was printed. Sessions without a terminal
+# (scp, sftp, rsync, `ssh host cmd`) are matched on stdin, stdout and stderr,
+# each on its own. Two habits keep them from firing on output that
 # merely mentions a command:
 #   - `[ \t]+`, not `\s+`: an argument is on the same line as its command.
 #   - an argument is required where the bare word is common in listings.

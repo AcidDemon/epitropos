@@ -2,12 +2,14 @@
 //!
 //! Sends native journal protocol datagrams to /run/systemd/journal/socket
 //! with EPITROPOS_* fields for SIEM ingestion. No external crate needed.
+//! OpenBSD has no journal: the same fields go to syslog under authpriv, at
+//! their PRIORITY.
 
-use std::os::unix::net::UnixDatagram;
-
-const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
-
+#[cfg(target_os = "linux")]
 fn send_journal_fields(fields: &[(&str, &str)]) {
+    use std::os::unix::net::UnixDatagram;
+    const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+
     let mut payload = String::new();
     for (key, value) in fields {
         payload.push_str(key);
@@ -21,6 +23,30 @@ fn send_journal_fields(fields: &[(&str, &str)]) {
     };
     // Best-effort: if the socket isn't available, silently skip.
     let _ = sock.send_to(payload.as_bytes(), JOURNAL_SOCKET);
+}
+
+/// `MESSAGE KEY="value" ...`, values Debug-quoted so no field can forge
+/// another or break the line.
+#[cfg(target_os = "openbsd")]
+fn send_journal_fields(fields: &[(&str, &str)]) {
+    let mut line = String::new();
+    let mut priority = libc::LOG_INFO;
+    for (key, value) in fields {
+        match *key {
+            "MESSAGE" => line.insert_str(0, value),
+            "PRIORITY" => priority = value.parse().unwrap_or(priority),
+            "SYSLOG_IDENTIFIER" => {}
+            _ => line.push_str(&format!(" {key}={value:?}")),
+        }
+    }
+    let Ok(msg) = std::ffi::CString::new(line.replace('\0', "?")) else {
+        return;
+    };
+    // sendsyslog(2): needs no socket, and pledge "stdio" covers it.
+    unsafe {
+        libc::openlog(c"epitropos".as_ptr(), 0, libc::LOG_AUTHPRIV);
+        libc::syslog(libc::LOG_AUTHPRIV | priority, c"%s".as_ptr(), msg.as_ptr());
+    }
 }
 
 pub fn session_start(
@@ -100,4 +126,16 @@ pub fn session_end(
     ];
 
     send_journal_fields(&fields);
+}
+
+/// At warning level: something about this session the operator has to know.
+pub fn session_warning(session_id: &str, user: &str, event: &str, msg: &str) {
+    send_journal_fields(&[
+        ("MESSAGE", msg),
+        ("PRIORITY", "4"),
+        ("SYSLOG_IDENTIFIER", "epitropos"),
+        ("EPITROPOS_EVENT", event),
+        ("EPITROPOS_SESSION_ID", session_id),
+        ("EPITROPOS_USER", user),
+    ]);
 }

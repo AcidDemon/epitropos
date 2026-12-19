@@ -1,12 +1,15 @@
 //! Inotify-driven daemon: when katagrapho finalizes a recording (its
 //! `.manifest.json` lands), correlate the local audit trail and write the
-//! `<recording>.privileges.json` sidecar. Mirrors epitropos-sentinel/watcher.rs,
-//! but runs on the RECORDING host reading the local `audit.log` (the sudo/su
-//! events happen here) rather than decrypting recordings on the collector.
+//! `<recording>.privileges.json` sidecar. Runs on the RECORDING host reading
+//! the local `audit.log` (the sudo/su events happen here) rather than
+//! decrypting recordings on the collector. Linux kernel audit only: elsewhere
+//! just the shared handler builds, so the workspace still compiles.
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +25,7 @@ pub struct WatchConfig {
     pub chain_head: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 pub fn serve(cfg: &WatchConfig, key: &KeyPair) -> Result<(), AuditError> {
     let mut inotify = Inotify::init().map_err(AuditError::Io)?;
     // MOVED_TO because katagrapho writes the manifest via tmp+rename; CREATE to
@@ -64,6 +68,7 @@ pub fn serve(cfg: &WatchConfig, key: &KeyPair) -> Result<(), AuditError> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn watch_tree(
     inotify: &mut Inotify,
     dir: &Path,

@@ -191,7 +191,9 @@ fn play_kgv1(mut file: std::fs::File, speed: f64, follow: bool) -> Result<(), St
                     let host = v["host"].as_str().unwrap_or("?");
                     let sid = v["session_id"].as_str().unwrap_or("?");
                     eprintln!("Recording: {sid} user={user} host={host}");
-                    if let (Some(c), Some(r)) = (v["cols"].as_u64(), v["rows"].as_u64()) {
+                    if v["mode"] == "pipe" {
+                        eprintln!("No terminal: the command's stdout and stderr follow");
+                    } else if let (Some(c), Some(r)) = (v["cols"].as_u64(), v["rows"].as_u64()) {
                         eprintln!("Terminal: {c}x{r}");
                     }
                     continue;
@@ -199,7 +201,7 @@ fn play_kgv1(mut file: std::fs::File, speed: f64, follow: bool) -> Result<(), St
             }
 
             match kind {
-                "out" => {
+                "out" | "err" => {
                     let t = v["t"].as_f64().unwrap_or(0.0);
                     let delay = (t - prev_time) / speed;
                     if delay > 0.0 && delay < 30.0 {
@@ -209,8 +211,13 @@ fn play_kgv1(mut file: std::fs::File, speed: f64, follow: bool) -> Result<(), St
                     if let Some(b64) = v["b"].as_str()
                         && let Ok(bytes) = base64_decode(b64)
                     {
-                        let _ = out.write_all(&bytes);
-                        let _ = out.flush();
+                        if kind == "err" {
+                            let _ = out.flush();
+                            let _ = io::stderr().write_all(&bytes);
+                        } else {
+                            let _ = out.write_all(&bytes);
+                            let _ = out.flush();
+                        }
                     }
                 }
                 "chunk" | "resize" | "in" | "end" | "rotate" | "header" => {

@@ -9,13 +9,19 @@ mod event_loop;
 mod journal;
 mod kgv1;
 mod log;
+mod pipe_loop;
 mod process;
 mod pty;
 mod rate_limit;
+#[cfg(target_os = "openbsd")]
+mod reaper;
+mod sandbox;
+#[cfg(target_os = "linux")]
 mod seccomp;
 mod session_id;
 mod signals;
 mod term_guard;
+#[cfg(target_os = "linux")]
 mod utmp;
 
 use std::ffi::CString;
@@ -24,8 +30,8 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use crate::error::EpitroposError;
 use config::FailMode;
 
-// Pre-forked hook runner. Spawned before seccomp so the helper process
-// can fork+exec without needing those syscalls in the sandbox.
+// Pre-forked hook runner. Spawned before seccomp (OpenBSD: the recorder pledge)
+// so the helper process can fork+exec without needing those in the sandbox.
 struct HookRunner {
     pipe_write: RawFd,
     pid: libc::pid_t,
@@ -70,17 +76,10 @@ impl HookRunner {
                 libc::close(pipe_write);
 
                 // Close all inherited FDs except pipe_read before dropping privs.
-                if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-                    let fds: Vec<i32> = entries
-                        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-                        .filter(|&fd| fd >= 3 && fd != pipe_read)
-                        .collect();
-                    for fd in fds {
-                        libc::close(fd);
-                    }
-                }
-
-                if crate::process::drop_to_real_user().is_err() {
+                if crate::pty::close_fds_above(3, Some(pipe_read)).is_err()
+                    || crate::process::drop_to_real_user().is_err()
+                    || sandbox::pledge("stdio exec").is_err()
+                {
                     libc::_exit(1);
                 }
 
@@ -171,9 +170,9 @@ fn wait_or_kill(pid: libc::pid_t, timeout: std::time::Duration) -> bool {
             return true;
         }
         if start.elapsed() >= timeout {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &mut status, 0);
+            // A kill that fails (EPERM) would leave the wait below blocking forever.
+            if process::signal_as_user(pid, libc::SIGKILL) == 0 {
+                unsafe { libc::waitpid(pid, &mut status, 0) };
             }
             return false;
         }
@@ -203,8 +202,16 @@ fn main() {
     }
 }
 
+/// What the shell runs on: a PTY, or pipes when sshd gave the session no
+/// terminal (ssh host cmd, scp, sftp, rsync, Ansible).
+enum Io {
+    Pty(pty::Pty),
+    Pipes(pipe_loop::Pipes),
+}
+
 fn run() -> Result<i32, EpitroposError> {
     process::sanitize_std_fds();
+    let pipe_mode = unsafe { libc::isatty(0) } != 1;
     process::verify_suid_context().map_err(EpitroposError::Privilege)?;
     let stashed_env = env::stash_shell_vars();
     // Capture SSH/PAM env vars BEFORE env::sanitize wipes them.
@@ -240,6 +247,7 @@ fn run() -> Result<i32, EpitroposError> {
     log::session_start(&session_id, &user.username);
 
     let hostname = asciicinema::get_hostname();
+    let boot_id = asciicinema::get_boot_id();
     journal::session_start(
         &session_id,
         &user.username,
@@ -256,6 +264,7 @@ fn run() -> Result<i32, EpitroposError> {
     // recording failure, so the recording fail-policy does not apply: a
     // recorded-but-killable session still violates require_pid_isolation, so we
     // deny unconditionally rather than routing through the open/closed policy.
+    #[cfg(target_os = "linux")]
     let ns_exec: Option<&str> = match process::resolve_isolation(
         std::path::Path::new(&cfg.general.ns_exec_path).exists(),
         cfg.general.require_pid_isolation,
@@ -277,6 +286,38 @@ fn run() -> Result<i32, EpitroposError> {
             )));
         }
     };
+    // No PID namespaces: the recorder takes itself out of the user's reach
+    // with its real uid instead, unconditionally (process::isolate_recorder).
+    #[cfg(target_os = "openbsd")]
+    let ns_exec: Option<&str> = None;
+    // Nor does anything kill the session's other processes at the end, set-id
+    // and doas'd ones included, but the reaper. Without it, no login, whatever
+    // fail_policy says, unless it is switched off: then the teardown kills
+    // what the recorder can signal (process::kill_session).
+    let sweep = cfg!(target_os = "openbsd") && !cfg.general.use_reaper;
+    #[cfg(target_os = "openbsd")]
+    let mut reaper = if sweep {
+        process::SWEEP_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+        journal::session_warning(
+            &session_id,
+            &user.username,
+            "reaper_off",
+            "epitropos-reaper is off (general.use_reaper = false): \
+             processes left at logout are not killed",
+        );
+        None
+    } else {
+        Some(reaper::Reaper::connect().map_err(EpitroposError::Privilege)?)
+    };
+    #[cfg(target_os = "openbsd")]
+    let reaper_fd = reaper.as_ref().map_or(-1, |r| r.fd());
+    #[cfg(target_os = "linux")]
+    let reaper_fd = -1;
+
+    // No live mirror for pipe sessions: their data is file transfers and what
+    // Ansible pushes, secrets included.
+    let live = cfg.live.enabled && !pipe_mode;
+    sandbox_setup(&cfg, &real_shell, !pipe_mode, live, sweep).map_err(EpitroposError::Privilege)?;
 
     let recipient = if cfg.encryption.enabled {
         Some(cfg.encryption.recipient_file.as_str())
@@ -293,8 +334,13 @@ fn run() -> Result<i32, EpitroposError> {
             }
         };
 
-    let pty = match pty::Pty::open() {
-        Ok(p) => p,
+    let io = if pipe_mode {
+        pipe_loop::Pipes::open().map(Io::Pipes)
+    } else {
+        pty::Pty::open().map(Io::Pty)
+    };
+    let mut io = match io {
+        Ok(io) => io,
         Err(reason) => {
             unsafe {
                 libc::kill(kata_pid, libc::SIGTERM);
@@ -306,8 +352,14 @@ fn run() -> Result<i32, EpitroposError> {
         }
     };
 
-    let (cols, rows) = pty::get_terminal_size(0).unwrap_or((80, 24));
-    let _ = pty::set_terminal_size(pty.master, cols, rows);
+    let (cols, rows) = match &io {
+        Io::Pty(pty) => {
+            let (cols, rows) = pty::get_terminal_size(0).unwrap_or((80, 24));
+            let _ = pty::set_terminal_size(pty.master, cols, rows);
+            (cols, rows)
+        }
+        Io::Pipes(_) => (0, 0),
+    };
 
     // Gate on the fd we actually write to: stdout may be redirected while the
     // login still has a terminal on stderr, and the notice has to reach it.
@@ -316,8 +368,8 @@ fn run() -> Result<i32, EpitroposError> {
     }
 
     let meta = asciicinema::Metadata {
-        hostname: asciicinema::get_hostname(),
-        boot_id: asciicinema::get_boot_id(),
+        hostname: hostname.clone(),
+        boot_id,
         audit_session_id,
         recording_id: session_id.clone(),
         user: user.username.clone(),
@@ -333,7 +385,14 @@ fn run() -> Result<i32, EpitroposError> {
         if header_fd >= 0 {
             let mut file = unsafe { std::fs::File::from_raw_fd(header_fd) };
             recorder
-                .write_header(&mut file, cols, rows, &real_shell, &term)
+                .write_header(
+                    &mut file,
+                    cols,
+                    rows,
+                    &real_shell,
+                    &term,
+                    if pipe_mode { "pipe" } else { "pty" },
+                )
                 .ok()
         } else {
             None
@@ -360,7 +419,7 @@ fn run() -> Result<i32, EpitroposError> {
         };
         extra_writers.push(w);
     }
-    if cfg.live.enabled {
+    if live {
         // Encrypted mirror: the proxy holds only the operator's public recipient
         // (config validated non-empty when live is enabled). Live viewing is
         // best-effort — a bad/unreadable recipient logs and skips the mirror
@@ -392,34 +451,61 @@ fn run() -> Result<i32, EpitroposError> {
         let _ = recorder.write_raw(&mut extra, bytes);
     }
 
-    let slave_fd = pty.open_slave()?;
+    #[cfg(target_os = "linux")]
+    let slave_path = match &io {
+        Io::Pty(pty) => Some(pty::slave_path(pty.master)?),
+        Io::Pipes(_) => None,
+    };
+    let (stdio, terminal) = match &io {
+        Io::Pty(pty) => ([pty.slave; 3], true),
+        Io::Pipes(pipes) => (pipes.child, false),
+    };
     let signal_state = signals::SignalState::setup()?;
 
     let command = detect_command();
     let shell_env = env::build_shell_env(&session_id, &stashed_env);
+    #[cfg(target_os = "openbsd")]
+    process::isolate_recorder().map_err(EpitroposError::Privilege)?;
     let shell_pid = process::spawn_shell(
-        slave_fd,
+        stdio,
+        terminal,
         &real_shell,
         &shell_env,
         command.as_deref(),
         ns_exec,
         cfg.general.no_new_privileges,
+        #[cfg(target_os = "openbsd")]
+        reaper.as_mut(),
     )?;
 
-    unsafe { libc::close(slave_fd) };
-    utmp::add_entry(&user.username, &pty.slave_path, shell_pid);
+    match &mut io {
+        Io::Pty(pty) => unsafe {
+            libc::close(pty.slave);
+        },
+        Io::Pipes(pipes) => pipes.close_child_ends(),
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = &slave_path {
+        utmp::add_entry(&user.username, path, shell_pid);
+    }
 
     // Spawn hook runner BEFORE seccomp so it can fork+exec.
     let hook_runner = HookRunner::spawn(&cfg, &session_id, &user.username);
 
-    // Proxy already runs as session-proxy (setuid). Just harden.
-    process::harden_proxy()?;
+    #[cfg(target_os = "linux")]
+    {
+        // Proxy already runs as session-proxy (setuid). Just harden.
+        process::harden_proxy()?;
+        seccomp::install_filter();
+    }
+    #[cfg(target_os = "openbsd")]
+    if let Err(e) = sandbox::pledge(&recorder_promises(!pipe_mode, live, sweep)) {
+        process::terminate_shell(shell_pid);
+        return Err(EpitroposError::Privilege(e));
+    }
 
-    seccomp::install_filter();
-
-    let is_tty = unsafe { libc::isatty(0) } == 1;
     // RAII: terminal is restored on drop, including on panic.
-    let _term_guard = if is_tty {
+    let _term_guard = if !pipe_mode {
         Some(
             term_guard::TerminalGuard::enter_raw(0)
                 .map_err(|e| EpitroposError::Privilege(format!("tcgetattr/tcsetattr: {e}")))?,
@@ -428,30 +514,52 @@ fn run() -> Result<i32, EpitroposError> {
         None
     };
 
-    let loop_cfg = event_loop::LoopConfig {
-        user_stdin: 0,
-        user_stdout: 1,
-        pty_master: pty.master,
-        signal_pipe: signal_state.pipe_read,
-        shell_pid,
-        kata_pid,
-        record_input: cfg.general.record_input,
-    };
-    let mut rate_limiter =
-        rate_limit::RateLimiter::new(cfg.limit.rate, cfg.limit.burst, cfg.limit.action.clone());
     let latency = cfg.general.latency.unwrap_or(10);
     let mut write_buf = buffer::FlushBuffer::new(pipe_write, latency);
     if let Some(max_bytes) = cfg.general.max_buffer_bytes {
         write_buf.set_max_size(max_bytes as usize);
     }
-    let result = event_loop::run(
-        &loop_cfg,
-        &signal_state,
-        &recorder,
-        &mut rate_limiter,
-        &mut write_buf,
-        &mut extra,
-    );
+    let mut result = match &mut io {
+        Io::Pty(pty) => {
+            let loop_cfg = event_loop::LoopConfig {
+                user_stdin: 0,
+                user_stdout: 1,
+                pty_master: pty.master,
+                signal_pipe: signal_state.pipe_read,
+                shell_pid,
+                kata_pid,
+                record_input: cfg.general.record_input,
+                reaper: reaper_fd,
+            };
+            let mut rate_limiter = rate_limit::RateLimiter::new(
+                cfg.limit.rate,
+                cfg.limit.burst,
+                cfg.limit.action.clone(),
+            );
+            event_loop::run(
+                &loop_cfg,
+                &signal_state,
+                &recorder,
+                &mut rate_limiter,
+                &mut write_buf,
+                &mut extra,
+            )
+        }
+        // Input always recorded, never rate limited, nothing mirrored but the
+        // header: see pipe_loop.
+        Io::Pipes(pipes) => {
+            let loop_cfg = pipe_loop::LoopConfig {
+                user_stdin: 0,
+                user_stdout: 1,
+                user_stderr: 2,
+                signal_pipe: signal_state.pipe_read,
+                shell_pid,
+                kata_pid,
+                reaper: reaper_fd,
+            };
+            pipe_loop::run(&loop_cfg, pipes, &signal_state, &recorder, &mut write_buf)
+        }
+    };
 
     // The session is over: remove the live mirror, which is how a viewer learns
     // of it. First thing, so nothing in the teardown below can leave it behind.
@@ -460,8 +568,30 @@ fn run() -> Result<i32, EpitroposError> {
     // until /run is cleared.
     drop(extra);
 
-    // Commit any trailing records that hadn't yet crossed a chunk boundary.
-    let _ = recorder.force_flush_chunk(&mut write_buf);
+    // Closing the master first lets a leftover that has output queued die at
+    // once: the last close of the slave waits up to 5 s for it to drain.
+    #[cfg(target_os = "openbsd")]
+    {
+        drop(io);
+        if let Some(r) = reaper.as_mut()
+            && !result.reaper_lost
+            && let Err(e) = r.end()
+        {
+            log::to_stderr(&format!("epitropos: {e}\n"));
+            journal::session_warning(&session_id, &user.username, "reaper_end_failed", &e);
+        }
+    }
+
+    // Commit any trailing records that hadn't yet crossed a chunk boundary,
+    // and hand katagrapho everything still buffered. That and its exit below
+    // share one 30s bound.
+    let teardown = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    if let Err(e) = recorder.force_flush_chunk(&mut write_buf)
+        && !result.recording_failed
+    {
+        result.recording_failed = true;
+        result.failure_reason = Some(e);
+    }
 
     // Restore the terminal before the teardown messages below, or they print
     // staircased in raw mode.
@@ -474,7 +604,10 @@ fn run() -> Result<i32, EpitroposError> {
     // session flock, so the next login for that session id looks nested and
     // runs unrecorded. 30s is generous for a final seal; past that the tail is
     // already lost and the teardown below matters more.
-    if !wait_or_kill(kata_pid, std::time::Duration::from_secs(30)) {
+    if !wait_or_kill(
+        kata_pid,
+        teardown.saturating_duration_since(std::time::Instant::now()),
+    ) {
         log::to_stderr(
             "epitropos: katagrapho did not exit within 30s; killed (final part may be truncated)\n",
         );
@@ -488,12 +621,32 @@ fn run() -> Result<i32, EpitroposError> {
             runner.trigger(reason);
         }
     }
+    if result.reaper_lost {
+        log::to_stderr("epitropos: lost epitropos-reaper; session ended\n");
+        journal::session_warning(
+            &session_id,
+            &user.username,
+            "reaper_lost",
+            "epitropos-reaper hung up or failed mid-session; session ended",
+        );
+    }
 
-    utmp::remove_entry(&pty.slave_path, shell_pid);
+    #[cfg(target_os = "linux")]
+    if let Some(path) = &slave_path {
+        utmp::remove_entry(path, shell_pid);
+    }
     // _session_lock's OwnedFd drops when run() returns, releasing the flock.
 
+    // Never a clean exit: the session was cut short.
+    let exit_code = if result.reaper_lost {
+        result.shell_exit_code.max(1)
+    } else {
+        result.shell_exit_code
+    };
     let end_reason = if result.recording_failed {
         "recording_failed"
+    } else if result.reaper_lost {
+        "reaper_lost"
     } else if result.terminated_by_signal {
         "signal"
     } else {
@@ -504,7 +657,7 @@ fn run() -> Result<i32, EpitroposError> {
         &user.username,
         &hostname,
         recorder.elapsed_secs(),
-        result.shell_exit_code,
+        exit_code,
         end_reason,
         0, // total_bytes not tracked at the proxy level; manifest has the real number
     );
@@ -513,10 +666,66 @@ fn run() -> Result<i32, EpitroposError> {
         &session_id,
         &user.username,
         recorder.elapsed_secs(),
-        result.shell_exit_code,
+        exit_code,
     );
 
-    Ok(result.shell_exit_code)
+    Ok(exit_code)
+}
+
+/// Until recorder_promises narrows them. pledge can only drop promises, so
+/// this holds everything the recorder pledges too.
+const SETUP_PROMISES: &str = "stdio rpath wpath cpath tty proc exec id";
+
+/// The event loop and the teardown: tty for winsize and termios (pipe sessions
+/// have no terminal, nor a live mirror), proc and id for
+/// process::signal_as_user, cpath to unlink the live mirror in its unveiled
+/// directory, ps for kill_session's sysctl without a reaper. The reaper socket
+/// is already connected, so stdio covers it, its watch in the loops included.
+#[cfg(target_os = "openbsd")]
+fn recorder_promises(terminal: bool, live_mirror: bool, sweep: bool) -> String {
+    let base = match (terminal, live_mirror) {
+        (false, _) => "stdio proc id",
+        (true, false) => "stdio tty proc id",
+        (true, true) => "stdio tty proc id cpath",
+    };
+    if sweep {
+        format!("{base} ps")
+    } else {
+        base.to_string()
+    }
+}
+
+/// OpenBSD: everything the setup phase opens or execs, and the promises for
+/// it, up to recorder_promises. No-op elsewhere.
+fn sandbox_setup(
+    cfg: &config::Config,
+    real_shell: &str,
+    terminal: bool,
+    live: bool,
+    sweep: bool,
+) -> Result<(), String> {
+    sandbox::unveil(&cfg.general.katagrapho_path, "x")?;
+    sandbox::unveil(real_shell, "x")?;
+    if !cfg.hooks.on_recording_failure.is_empty() {
+        sandbox::unveil(&cfg.hooks.on_recording_failure, "x")?;
+    }
+    if terminal {
+        sandbox::unveil("/dev/ptm", "rw")?;
+    }
+    if live {
+        sandbox::unveil(&cfg.live.recipient_file, "r")?;
+        sandbox::unveil(&cfg.live.directory, "wc")?;
+    }
+    for w in &cfg.writers {
+        if let config::WriterConfig::File { path } = w {
+            sandbox::unveil(path, "wc")?;
+        }
+    }
+    if sweep {
+        sandbox::pledge(&format!("{SETUP_PROMISES} ps"))
+    } else {
+        sandbox::pledge(SETUP_PROMISES)
+    }
 }
 
 /// Resolve shell from argv0 symlink or config, validate against allowed shells.

@@ -402,6 +402,18 @@ fn reject_wording(status: u16) -> (&'static str, &'static str) {
     }
 }
 
+/// ureq 2 returns every status >= 400 as `Error::Status`, which would send
+/// each collector verdict down the transport-error path and retry it forever.
+/// Hand those back as responses; only real transport failures stay errors.
+fn http_response(
+    r: Result<ureq::Response, ureq::Error>,
+) -> Result<ureq::Response, Box<ureq::Error>> {
+    match r {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(r),
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
 /// Resolve the recording + manifest sidecar for one head-log entry, or say why
 /// not. Returns Err rather than None on purpose: the caller must stop, never
 /// skip forward (see `stop_chain_gap`).
@@ -519,11 +531,13 @@ fn cmd_push(_args: &[String]) -> Result<(), String> {
         let url = format!("https://{collector_addr}/v1/sessions/{session_id}/parts/{part}");
         eprintln!("Pushing {session_id} part {part}...");
 
-        match agent
-            .post(&url)
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(&body)
-        {
+        let resp = http_response(
+            agent
+                .post(&url)
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(&body),
+        );
+        match resp {
             Ok(r) if status_advances_cursor(r.status()) => {
                 eprintln!("  OK ({})", r.status());
             }
@@ -741,6 +755,49 @@ mod tests {
         assert_ne!(label, "PERMANENT REJECT");
         assert!(!advice.contains("cannot help"));
         assert_eq!(reject_wording(403).0, "PERMANENT REJECT");
+    }
+
+    #[test]
+    fn collector_rejections_reach_the_status_arms() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [
+                "409 Conflict",
+                "412 Precondition Failed",
+                "503 Service Unavailable",
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                // Drain the whole request (headers, then the one-byte body):
+                // closing with unread bytes resets the connection.
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.ends_with(b"\r\n\r\nx") {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "client closed early");
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = "nope";
+                write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let agent = ureq::AgentBuilder::new().build();
+        for want in [409, 412, 503] {
+            let r = http_response(agent.post(&format!("http://{addr}/")).send_bytes(b"x"))
+                .unwrap_or_else(|e| panic!("HTTP {want} came back as a transport error: {e}"));
+            assert_eq!(r.status(), want);
+            assert_eq!(r.into_string().unwrap(), "nope");
+        }
+        server.join().unwrap();
+
+        // Nothing listening any more: that must stay an error so the timer retries.
+        assert!(http_response(agent.post(&format!("http://{addr}/")).send_bytes(b"x")).is_err());
     }
 
     #[test]
